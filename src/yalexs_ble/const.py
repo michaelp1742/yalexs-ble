@@ -60,11 +60,13 @@ class Commands(IntEnum):
     READSETTING = 0x04
     UNLOCK = 0x0A
     LOCK = 0x0B
+    SETRTC = 0x10
     KEYCODE_SET = 0x27
     KEYCODE_CLEAR = 0x28
     KEYCODE_ACCESS = 0x2B
     KEYCODE_COMMIT = 0x2C
     GETLOG = 0x2D
+    TIMEZONE_INFO = 0x30
     SETUNITY = 0x34
     GETUNITY = 0x35
     KEYCODE_GET = 0x39
@@ -219,6 +221,14 @@ class StatusReply:
     """The value of a status poll, with the times of the poll's exchange."""
 
     value: int
+    times: ExchangeTimes
+
+
+@dataclass(frozen=True, slots=True)
+class RtcWrite:
+    """The second written to the lock's clock, with the times of the write."""
+
+    second: int
     times: ExchangeTimes
 
 
