@@ -33,11 +33,13 @@ from yalexs_ble.const import (
     Brand,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockState,
     LockStateValue,
     LockStatus,
     OperationError,
+    StatusReply,
     StatusType,
 )
 from yalexs_ble.lock import Lock
@@ -6695,6 +6697,13 @@ def _patched_clock() -> Iterator[list[float]]:
         yield clock
 
 
+@contextmanager
+def _patched_host_time(now: float) -> Iterator[None]:
+    """Hold the host clock the session reads at now."""
+    with patch("yalexs_ble.session.time", lambda: now):
+        yield
+
+
 def _lock_on_a_real_session(push_lock: PushLock) -> tuple[Lock, Session, MagicMock]:
     """A connected Lock on a real Session whose frames reach push_lock unencrypted.
 
@@ -9082,6 +9091,10 @@ _STATUS_ANSWERS = {
 }
 
 
+# The host time _patched_host_time holds for the commands below.
+_HOST_TIME = 1793750706.5
+
+
 def _record_and_answer(
     session: Session, client: MagicMock, answers: dict[tuple[int, int], bytes]
 ) -> list[bytes]:
@@ -9098,6 +9111,168 @@ def _record_and_answer(
 
     client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
     return written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "name"),
+    [
+        ("get_status", (0x0A,), "get_status 0x0A"),
+    ],
+)
+async def test_push_status_poll_warns_once_on_no_answer(
+    method: str,
+    args: tuple[int, ...],
+    name: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One warning names the command and status type and says it was not answered."""
+    push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
+    client.write_gatt_char = AsyncMock()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
+        pytest.raises(TimeoutError) as raised,
+    ):
+        await getattr(push_lock, method)(*args)
+
+    error = f"Test Lock: lock did not answer {name}"
+    assert str(raised.value) == error
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == [f"Test Lock: {name} failed: TimeoutError: {error}"]
+
+
+@pytest.mark.asyncio
+async def test_push_undecoded_status_answers_publish_no_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An undecoded status answer publishes nothing and keeps lock_state."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
+    lock, session, client = _lock_on_a_real_session(push_lock)
+    before = LockState(
+        lock=LockStatus.LOCKED,
+        door=DoorStatus.CLOSED,
+        battery=None,
+        auth=AuthState(successful=True),
+    )
+    push_lock._lock_state = before
+    published: list[LockState] = []
+    push_lock.register_callback(lambda state, info, conn: published.append(state))
+    _record_and_answer(
+        session,
+        client,
+        {
+            (Commands.GETSTATUS.value, StatusType.RTC.value): _answer_frame(
+                Commands.GETSTATUS.value,
+                StatusType.RTC.value,
+                (1793448000).to_bytes(4, "little"),
+            ),
+        },
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+    ):
+        assert (await push_lock.get_status(StatusType.RTC)).value == 1793448000
+
+    assert published == []
+    assert push_lock.lock_state == before
+    assert "Unknown state" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "opcode", "answer", "returned"),
+    [
+        pytest.param(
+            "get_status",
+            (StatusType.RTC.value,),
+            Commands.GETSTATUS,
+            1793448000,
+            StatusReply(1793448000, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
+            id="status-poll-during-a-cycle",
+        ),
+    ],
+)
+async def test_the_cycle_after_a_status_poll_writes_no_command(
+    method: str,
+    args: tuple[int, ...],
+    opcode: Commands,
+    answer: int,
+    returned: object,
+) -> None:
+    """The update cycle that follows a get_status writes no command."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:3f")
+    lock, session, client = _lock_on_a_real_session(push_lock)
+    answers = dict(_STATUS_ANSWERS)
+    answers[(opcode.value, args[0])] = _answer_frame(
+        opcode.value, args[0], answer.to_bytes(4, "little")
+    )
+    written = _record_and_answer(session, client, answers)
+    published: list[LockState] = []
+    cycle_connecting = asyncio.Event()
+    cycle_released = asyncio.Event()
+
+    async def ensure_connected() -> Lock:
+        cycle_connecting.set()
+        await cycle_released.wait()
+        return lock
+
+    with (
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        _patched_host_time(_HOST_TIME),
+    ):
+        # The first cycle polls the lock status, so the cycle under test has a reading.
+        cycle = asyncio.create_task(push_lock._update())
+        await cycle_connecting.wait()
+        # The command queues on the operation lock the first cycle holds, so a flag
+        # set before the command would be cleared by that cycle's poll.
+        command = asyncio.create_task(getattr(push_lock, method)(*args))
+        await asyncio.sleep(0)
+        cycle_released.set()
+        await cycle
+        push_lock.register_callback(lambda state, info, conn: published.append(state))
+        assert await command == returned
+        await push_lock._update()
+
+    push_lock._running = False
+
+    assert [(Commands(command[0x01]), command[0x04]) for command in written] == [
+        (Commands.GETSTATUS, StatusType.BATTERY.value),
+        (Commands.GETSTATUS, StatusType.DOOR_ONLY.value),
+        (Commands.GETSTATUS, StatusType.LOCK_ONLY.value),
+        (opcode, args[0]),
+    ]
+    # The cycle under test publishes its state on completion.
+    assert [state.lock for state in published] == [LockStatus.LOCKED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "args", "match"),
+    [
+        ("get_status", (0x100,), "Status type is not an unsigned one-byte value"),
+        ("get_status", (-1,), "Status type is not an unsigned one-byte value"),
+    ],
+)
+async def test_push_status_poll_refuses_a_bad_argument(
+    name: str,
+    args: tuple[int, ...],
+    match: str,
+) -> None:
+    """A bad argument raises ValueError without taking the operation lock."""
+    push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
+
+    with pytest.raises(ValueError, match=match):
+        # Held, so a command that took the operation lock would time out here.
+        async with push_lock._operation_lock, asyncio.timeout(1):
+            await getattr(push_lock, name)(*args)
+
+    push_lock._running = False
 
 
 @pytest.mark.asyncio

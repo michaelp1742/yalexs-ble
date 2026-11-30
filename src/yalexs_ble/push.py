@@ -39,12 +39,14 @@ from .const import (
     LockState,
     LockStateValue,
     LockStatus,
+    StatusReply,
 )
 from .lock import (
     Lock,
     validate_keycode_slot,
     validate_parameter_id,
     validate_parameter_value,
+    validate_status_type,
     validate_unity_parameter_value,
 )
 from .session import (
@@ -1306,6 +1308,14 @@ class PushLock:
         """Clear a keypad slot."""
         validate_keycode_slot(slot)
         await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
+
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll for one status type and return its value and times."""
+        validate_status_type(status_type)
+        return await self._run_on_lock(
+            f"get_status 0x{status_type:02X}",
+            lambda lock: lock.get_status(status_type),
+        )
 
     async def get_parameter(self, parameter: int) -> int:
         """Read one parameter from the lock and return the value it reports."""
