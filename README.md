@@ -29,6 +29,24 @@
 
 Bluetooth control of Yale and August locks
 
+## Open pull requests merged on this branch
+
+This branch is yalexs-ble 10.0.0 (`0e2ad946`) with the open pull requests below merged one at a time in this order, and the test suite passed on Python 3.13 after each merge. After the last merge, pre-commit on every file and the test suite on Python 3.11 to 3.15 also passed.
+
+1. [#443](https://github.com/Yale-Libs/yalexs-ble/pull/443) fix: freshly encrypt each retried write. Based on `main`. Merge commit `01cfa41e`.
+2. [#444](https://github.com/Yale-Libs/yalexs-ble/pull/444) fix: log a failed connect attempt at debug. Based on `main`. Merge commit `ba03d9e5`.
+3. [#426](https://github.com/Yale-Libs/yalexs-ble/pull/426) feat!: drain the activity log in a task of its own. Based on `main`. Merge commit `18db4406`.
+4. [#445](https://github.com/Yale-Libs/yalexs-ble/pull/445) fix: keep a failed disconnect or a stop from failing a call or the next connect. Based on [#426](https://github.com/Yale-Libs/yalexs-ble/pull/426) and [#443](https://github.com/Yale-Libs/yalexs-ble/pull/443). Merge commit `cae9676a`.
+5. [#427](https://github.com/Yale-Libs/yalexs-ble/pull/427) feat!: remove the auto-lock API and the setting read behind it. Based on `main`. Merge commit `90c708a4`.
+6. [#428](https://github.com/Yale-Libs/yalexs-ble/pull/428) feat: add the parameter ioctls, get_parameter and set_parameter. Based on [#427](https://github.com/Yale-Libs/yalexs-ble/pull/427). Merge commit `a93ecdfe`.
+7. [#442](https://github.com/Yale-Libs/yalexs-ble/pull/442) feat: add get_unity_parameter and set_unity_parameter. Based on [#428](https://github.com/Yale-Libs/yalexs-ble/pull/428). Merge commit `e8fadbfa`.
+8. [#438](https://github.com/Yale-Libs/yalexs-ble/pull/438) feat: add get_status, a status poll for the lock's clock and the other status types. Based on `main`. Merge commit `8a310d78`.
+9. [#439](https://github.com/Yale-Libs/yalexs-ble/pull/439) feat: add sync_rtc, set_rtc and set_timezone_info, the clock and time zone writes. Based on [#438](https://github.com/Yale-Libs/yalexs-ble/pull/438). Merge commit `8cd8921b`.
+10. [#447](https://github.com/Yale-Libs/yalexs-ble/pull/447) feat: add clear_log, and clear an activity log too large to read. Based on [#426](https://github.com/Yale-Libs/yalexs-ble/pull/426). Merge commit `7cf95c8c`.
+11. [#449](https://github.com/Yale-Libs/yalexs-ble/pull/449) feat!: send no command after a stop, and raise typed errors for a stopped PushLock. Based on [#438](https://github.com/Yale-Libs/yalexs-ble/pull/438) and [#443](https://github.com/Yale-Libs/yalexs-ble/pull/443). Merge commit `2765c701`.
+
+Merges 4 to 11 resolve conflicts between these pull requests, and some of them also change code outside the conflicts where one pull request's change affects another's code. The message of each of these merge commits has one line for each file with a conflict, saying what the merge did in that file.
+
 ## Installation
 
 Install this via pip (or your favourite package manager):
