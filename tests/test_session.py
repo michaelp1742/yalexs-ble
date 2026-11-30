@@ -50,7 +50,7 @@ def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
     Pass-through crypto by default; with ``key``, the real CBC contexts.
     """
     client = MagicMock(is_connected=True, disconnect=AsyncMock())
-    session = Session(client, "testlock", asyncio.Lock(), set(), received.append)
+    session = Session(client, "testlock", asyncio.Lock(), set(), set(), received.append)
     if key is None:
         session.decrypt = bytes  # type: ignore[method-assign, assignment]
         session.cipher_encrypt = MagicMock(update=bytes)
@@ -487,7 +487,7 @@ def _lock_decryptor(key: bytes, mode: modes.Mode) -> Callable[[bytes], bytes]:
 def _make_secure_session() -> SecureSession:
     """Create a SecureSession keyed with SESSION_KEY on a mock client."""
     session = SecureSession(
-        MagicMock(is_connected=True), "testlock", asyncio.Lock(), set(), 1
+        MagicMock(is_connected=True), "testlock", asyncio.Lock(), set(), set(), 1
     )
     session.set_key(SESSION_KEY)
     return session
@@ -659,7 +659,7 @@ def _make_operation_session(
     client.is_connected = True
     client.write_gatt_char = AsyncMock()
     client.disconnect = AsyncMock()
-    session = Session(client, "mylock", asyncio.Lock(), set(), state_callback)
+    session = Session(client, "mylock", asyncio.Lock(), set(), set(), state_callback)
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
         modes.CBC(bytes(16)),
@@ -2113,16 +2113,27 @@ async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
     ("error", "level"),
     [
         (BleakError("disconnect refused"), logging.DEBUG),
-        (TimeoutError(), logging.ERROR),
+        (TimeoutError(), logging.DEBUG),
+        (AttributeError("no attribute"), logging.DEBUG),
+        (EOFError("eof"), logging.DEBUG),
+        (BrokenPipeError("pipe"), logging.DEBUG),
+        (RuntimeError("backend fault"), logging.ERROR),
     ],
-    ids=["bleak_error", "timeout"],
+    ids=[
+        "bleak_error",
+        "timeout",
+        "attribute_error",
+        "eof_error",
+        "broken_pipe",
+        "runtime_error",
+    ],
 )
-async def test_a_raised_disconnect_after_a_failed_write_logs_debug_only_for_bleak_error(
+async def test_a_raised_disconnect_after_a_failed_write_logs_debug_for_a_known_failure(
     error: Exception,
     level: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A BleakError from the disconnect is logged at DEBUG and other errors at ERROR."""
+    """A BLEAK_RETRY_EXCEPTIONS error is logged at DEBUG and other errors at ERROR."""
     session = _make_session([])
     session.client.write_gatt_char = AsyncMock(side_effect=BleakError("write failed"))
     session.client.disconnect = AsyncMock(side_effect=error)
