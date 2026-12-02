@@ -157,7 +157,7 @@ class CodeDeleted(LogRecord):
 
 @dataclass(frozen=True)
 class _TimeStamp(LogRecord):
-    """The layout of the AllCodesDeleted and FactoryReset records."""
+    """The layout of the AllCodesDeleted record."""
 
     time_stamp: int
 
@@ -172,8 +172,15 @@ class AllCodesDeleted(_TimeStamp):
 
 
 @dataclass(frozen=True)
-class FactoryReset(_TimeStamp):
+class FactoryReset(LogRecord):
     """A FactoryReset record (log_type 0x09)."""
+
+    time_stamp: int
+    reset_source: int
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Self:
+        return cls(raw, time_stamp=_u32(raw, 5), reset_source=raw[9])
 
 
 @dataclass(frozen=True)
@@ -316,11 +323,25 @@ class BCMTest(LogRecord):
 
 
 @dataclass(frozen=True)
+class AccessoryEvent(LogRecord):
+    """An AccessoryEvent record (log_type 0x11)."""
+
+    time_stamp: int
+    accessory_event_type: int
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Self:
+        return cls(raw, time_stamp=_u32(raw, 5), accessory_event_type=raw[9])
+
+
+@dataclass(frozen=True)
 class HomekeyOperation(LogRecord):
     """A HomekeyOperation record (log_type 0x12)."""
 
     time_stamp: int
     current_lock_state: LockStatus
+    # The vendor's parser does not read this nibble.
+    door_lock_state_high_nibble: int
     battery_level_decivolt: int
     key_id: int
     error: int
@@ -331,6 +352,7 @@ class HomekeyOperation(LogRecord):
             raw,
             time_stamp=_u32(raw, 5),
             current_lock_state=_lock_state(raw[9] & 0x0F),
+            door_lock_state_high_nibble=raw[9] >> 4,
             battery_level_decivolt=raw[11],
             key_id=_u32(raw, 12),
             error=raw[10],
@@ -435,6 +457,7 @@ _COMMON_RECORDS: Mapping[int, Callable[[bytes], LogRecord]] = {
     LogType.CREDENTIAL_OPERATION: CredentialOperation.decode,
     LogType.TAMPER: Tamper.decode,
     LogType.BCM_TEST: BCMTest.decode,
+    LogType.ACCESSORY_EVENT: AccessoryEvent.decode,
     LogType.HOMEKEY_OPERATION: HomekeyOperation.decode,
     LogType.DPS_INFO: DPSInfo.decode,
     LogType.DOOR_STATE_CHANGED: DoorStateChanged.decode,
