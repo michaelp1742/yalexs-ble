@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from yalexs_ble.activity_capture import log_record
+from yalexs_ble.activity_capture import log_record, logger_for
 from yalexs_ble.const import DoorStatus, LockStatus
 
 # The capture's clock: 2026-10-24 12:00:00.250 in Sydney.
@@ -125,7 +125,7 @@ def test_the_capture_line_splits_on_spaces_into_its_fields_in_order(
         ),
     ):
         log_record(
-            "AA:BB:CC:DD:EE:FF",
+            logger_for("AA:BB:CC:DD:EE:FF"),
             "Test Lock",
             bytes.fromhex(frame),
             True,
