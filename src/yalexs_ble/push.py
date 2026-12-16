@@ -8,7 +8,7 @@ import struct
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, TypeVar, cast
+from typing import Any, NoReturn, TypeVar, cast
 
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakError
@@ -41,6 +41,7 @@ from .const import (
     RtcWrite,
     StatusReply,
 )
+from .lease import LEASE_MAX_TIME, LEASE_WATCHDOG, LeasedLock, _require_above_zero
 from .lock import (
     KEYCODE_ACCESS_ALWAYS,
     KEYCODE_CREDENTIAL_ALL,
@@ -69,6 +70,7 @@ from .session import (
     OperationIncompleteError,
     ResponseError,
     ResultUnknownError,
+    Session,
     YaleXSBLEError,
 )
 from .util import (
@@ -238,6 +240,7 @@ _OPTIONS: dict[str, tuple[str, type]] = {
     "battery_reporting": ("_battery_reporting", bool),
     "clock": ("_clock", bool),
     "door_sense": ("_door_sense_override", bool),
+    "lease": ("_lease", bool),
     "parameters": ("_parameters", bool),
     "secure_mode": ("_secure_mode", bool),
     "status": ("_status", bool),
@@ -355,6 +358,16 @@ def _retry_lock_operation(func: WrapFuncType) -> WrapFuncType:
     )
 
 
+def _retry_until_leased(func: WrapFuncType) -> WrapFuncType:
+    """Retry as retry_bluetooth_connection_error does until a lease calls its operation.
+
+    From then an error is raised as the last attempt raises it.
+    """
+    return _retry_on_connection_error(
+        func, lambda lock, error: lock._end_a_retry_once_leased(error)
+    )
+
+
 def _retry_on_connection_error(
     func: WrapFuncType,
     before_retry: Callable[[PushLock, Exception | None], None] | None,
@@ -399,9 +412,7 @@ def _retry_on_connection_error(
                         max_attempts,
                         exc_info=True,
                     )
-                    if is_disconnected_error(err):
-                        raise DisconnectedError(str(err)) from err
-                    raise
+                    _raise_as_last_attempt(err)
                 # Backoff-class errors (BleakDBusError, DisconnectedError) get
                 # a brief pause so the BLE stack can settle before reconnecting.
                 backoff = 0.25 if isinstance(err, RETRY_BACKOFF_EXCEPTIONS) else 0
@@ -420,11 +431,19 @@ def _retry_on_connection_error(
                 )
                 if backoff:
                     await asyncio.sleep(backoff)
-        # Below the re-auth latch an auth failure is read as a link dropped
-        # mid-authentication, so the exhausted attempts fail as a disconnect.
-        raise DisconnectedError(str(last_error)) from last_error
+        assert last_error is not None  # nosec
+        _raise_as_last_attempt(last_error)
 
     return cast(WrapFuncType, _async_wrap_retry_bluetooth_connection_error)
+
+
+def _raise_as_last_attempt(error: Exception) -> NoReturn:
+    """Raise error as a retried call's last attempt raises it."""
+    # Below the re-auth latch an auth failure is read as a link dropped
+    # mid-authentication, so it fails as a disconnect.
+    if isinstance(error, AuthError) or is_disconnected_error(error):
+        raise DisconnectedError(str(error)) from error
+    raise error
 
 
 # The secure lock a reported status settles to; a status absent here applies
@@ -801,6 +820,7 @@ class PushLock:
         # No library code acts on these: an accepted name tells a consumer that
         # this version has the calls the name stands for.
         self._clock: bool | None = None
+        self._lease: bool | None = None
         self._parameters: bool | None = None
         self._secure_mode: bool | None = None
         self._status: bool | None = None
@@ -916,18 +936,52 @@ class PushLock:
 
     def _keep_alive(self) -> None:
         """Keep the lock connection alive."""
-        if not self._always_connected:
+        if (leased := self._active_lease()) is not None:
+            self._schedule_next_keep_alive(self._keep_lease_alive(leased))
             return
-        _LOGGER.debug("%s: Executing keep alive", self.name)
-        if not self._update_in_flight():
-            if self.is_connected and self._floor_outlasts_the_link():
-                # A read that returns no position keeps the link up when the
-                # floor's end would come after the lock's idle cutoff.
-                self.background_task(self._keep_link_alive())
-            # Debounced so a backoff longer than KEEP_ALIVE_TIME is not pushed
-            # out on every tick; a running update re-arms on its own exit.
-            self._schedule_future_update_with_debounce(self._reconnect_backoff)
+        if self._always_connected:
+            _LOGGER.debug("%s: Executing keep alive", self.name)
+            if not self._update_in_flight():
+                if self.is_connected and self._floor_outlasts_the_link():
+                    # A read that returns no position keeps the link up when the
+                    # floor's end would come after the lock's idle cutoff.
+                    self.background_task(self._keep_link_alive())
+                # Debounced so a backoff longer than KEEP_ALIVE_TIME is not pushed
+                # out on every tick; a running update re-arms on its own exit.
+                self._schedule_future_update_with_debounce(self._reconnect_backoff)
         self._schedule_next_keep_alive(KEEP_ALIVE_TIME)
+
+    def _active_lease(self) -> LeasedLock | None:
+        """Return the lease that holds the lock, if one does."""
+        if (leased := self._leased_lock) is not None and not leased._ended:
+            return leased
+        return None
+
+    def _keep_lease_alive(self, leased: LeasedLock) -> float:
+        """Start a Nop if one is due; return the seconds until the next is due."""
+        lock = leased._lock
+        if not lock.is_connected:
+            return KEEP_ALIVE_TIME
+        session = lock.session
+        assert session is not None  # nosec
+        if (due_in := self._nop_due_in(session)) > 0:
+            return due_in
+        self.background_task(self._write_nop(leased, session))
+        return KEEP_ALIVE_TIME
+
+    def _nop_due_in(self, session: Session) -> float:
+        """Return the seconds until a Nop is due, from the latest frame written."""
+        return KEEP_ALIVE_TIME - session.time_since_last_write()
+
+    async def _write_nop(self, leased: LeasedLock, session: Session) -> None:
+        """Write a Nop unless the lease ended or another frame was written first."""
+        try:
+            await session.write_nop(
+                lambda: not leased._ended and self._nop_due_in(session) <= 0
+            )
+        # A failed Nop ended the link or found it ended, so the next exchange raises.
+        except RETRYABLE_EXCEPTIONS as ex:
+            _LOGGER.debug("%s: Keep-alive Nop failed: %s", self.name, _exc_cause(ex))
 
     async def _keep_link_alive(self) -> None:
         """Send a read that returns no position: the battery, or else the door."""
@@ -987,7 +1041,7 @@ class PushLock:
     def _schedule_next_keep_alive(self, delay: float) -> None:
         """Schedule the next keep alive."""
         self._cancel_keepalive_timer()
-        if not self._always_connected or not self._running:
+        if not self._running:
             return
         _LOGGER.debug(
             "%s: Scheduling next keep alive in %s seconds",
@@ -1263,6 +1317,8 @@ class PushLock:
         self._operation_answered = False
         self._operation_failure = None
         self._command_may_have_reached_lock = False
+        # The lease whose operation the current attempt on the lock called, if any.
+        self._leased_lock: LeasedLock | None = None
 
     @operation_lock
     async def _run_lock_operation(self, operation: _LockOperation) -> None:
@@ -1677,6 +1733,47 @@ class PushLock:
         """Discard every unread record in the lock's activity log."""
         await self._run_on_lock("clear_log", lambda lock: lock.clear_log())
 
+    async def lease_lock(
+        self,
+        name: str,
+        operation: Callable[[LeasedLock], Awaitable[_T]],
+        *,
+        watchdog: float = LEASE_WATCHDOG,
+        max_time: float = LEASE_MAX_TIME,
+    ) -> _T:
+        """Lease the lock to operation, call it once, and return what it returns.
+
+        The lease is taken back after watchdog seconds with no exchange open, after
+        min(max_time, LEASE_MAX_TIME) seconds, or at a stop.
+        """
+        _require_above_zero(self.name, "watchdog", watchdog)
+        _require_above_zero(self.name, "max_time", max_time)
+        longest = min(max_time, LEASE_MAX_TIME)
+        return await self._run_on_lock(
+            name, lambda lock: self._run_lease(name, lock, operation, watchdog, longest)
+        )
+
+    async def _run_lease(
+        self,
+        name: str,
+        lock: Lock,
+        operation: Callable[[LeasedLock], Awaitable[_T]],
+        watchdog: float,
+        max_time: float,
+    ) -> _T:
+        """Lease lock to operation and run it until it ends or the lease is taken
+        back."""
+        self._leased_lock = leased = LeasedLock(
+            name, lambda: self.name, lock, watchdog, max_time
+        )
+        return await leased._run(operation, self._keep_alive, self._raise_if_stopped)
+
+    def _end_a_retry_once_leased(self, error: Exception | None) -> None:
+        """Raise error as the last attempt would once a lease called its operation."""
+        if self._leased_lock is not None:
+            assert error is not None  # nosec
+            _raise_as_last_attempt(error)
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
@@ -1686,6 +1783,9 @@ class PushLock:
             with self._call_scope(name):
                 outcome = await self._attempt_on_lock(name, operation)
             if isinstance(outcome, TimeoutError):
+                leased = self._leased_lock
+                if leased is not None and leased._taken_back.done():
+                    raise outcome  # noqa: TRY301
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}{_exc_detail(outcome)}"
                 ) from outcome
@@ -1696,11 +1796,12 @@ class PushLock:
             raise
         return outcome
 
-    @retry_bluetooth_connection_error
+    @_retry_until_leased
     async def _attempt_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T | TimeoutError:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
+        self._leased_lock = None
         # Not reconnected to resend after a stop.
         self._raise_if_stopped(name)
         lock = await self._connect_for(name)
@@ -1710,8 +1811,17 @@ class PushLock:
             # Raised, it would make the retry decorator reconnect and resend.
             return err
         self._record_auth_success()
-        self._complete_operation(time.monotonic())
+        self._complete_operation(self._answered_at(lock))
         return result
+
+    def _answered_at(self, lock: Lock) -> float:
+        """Return the time to record the command that just ended as answered at."""
+        now = time.monotonic()
+        if self._leased_lock is None or not lock.is_connected:
+            return now
+        # The lock's idle window runs from the latest frame it received.
+        assert lock.session is not None  # nosec
+        return now - lock.session.time_since_last_write()
 
     @contextlib.contextmanager
     def _call_scope(self, name: str) -> Iterator[None]:
@@ -2461,6 +2571,8 @@ class PushLock:
             self._update_task.cancel()
         self._cancel_keepalive_timer()
         self._activity_drain.cancel()
+        if (leased := self._active_lease()) is not None:
+            leased._take_back("at a stop", keep_open_exchange=True)
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.

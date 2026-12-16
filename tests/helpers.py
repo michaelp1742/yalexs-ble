@@ -1,14 +1,33 @@
 """Frames and helpers shared by the lock, push and session tests."""
 
+import asyncio
+import gc
+import logging
 import math
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from bleak.backends.scanner import AdvertisementData
 
-from yalexs_ble.const import RESPONSE_FRAME_LEN, Commands, StatusType
+from yalexs_ble.activity_log import LogRecord
+from yalexs_ble.const import (
+    RESPONSE_FRAME_LEN,
+    BatteryState,
+    Commands,
+    DoorStatus,
+    LockInfo,
+    LockState,
+    LockStatus,
+    StatusType,
+)
+from yalexs_ble.lock import Lock
+from yalexs_ble.push import LogRecordCallback, PushLock
+from yalexs_ble.session import Session
 from yalexs_ble.util import _simple_checksum
 
 
@@ -278,6 +297,15 @@ def with_checksum(hex_str: str) -> bytes:
     return checksummed(bytes.fromhex(hex_str))
 
 
+async def spin_until(predicate: Callable[[], object]) -> None:
+    """Yield to the event loop until predicate() holds, a thousand times at most."""
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the condition was never reached")
+
+
 def call_method(
     target: object, method: str, args: tuple[Any, ...] | dict[str, Any]
 ) -> Any:
@@ -287,6 +315,8 @@ def call_method(
     return getattr(target, method)(*args)
 
 
+# The Nop as the session builds it, before encryption.
+NOP_FRAME = bytes.fromhex("ee2200ee0000000000000000000000000200")
 # A SetRTC acknowledgment captured on 2026-11-04 from a Yale lock.
 CLOCK_WRITE_ACK = bytes.fromhex("aa1000c7b376ea6a00000000000000000200")
 # The time CLOCK_WRITE_ACK answers.
@@ -470,6 +500,263 @@ CLOCK_TIMESTAMP_BAD_ARGUMENTS = [
         id="a-timestamp-past-four-bytes",
     ),
 ]
+# Shared battery-supporting lock used across tests. model is not in
+# NO_BATTERY_SUPPORT_MODELS, so the battery-workaround path is not taken.
+TEST_LOCK_INFO = LockInfo(
+    manufacturer="August",
+    model="ASL-03",
+    serial="12345",
+    firmware="2.0.0",
+)
+
+
+def _cancel_timers(push_lock: PushLock) -> None:
+    """Cancel the timers and the drain task a test left running, so none outlives it."""
+    push_lock._cancel_future_update()
+    push_lock._cancel_disconnect_timer()
+    push_lock._cancel_keepalive_timer()
+    push_lock._cancel_jam_hold_timer()
+    push_lock._activity_drain.cancel()
+
+
+def _named_push_lock(
+    address: str, *, always_connected: bool, key: str = "0800200c9a66", **kwargs: Any
+) -> PushLock:
+    """A named PushLock with the canonical test slot and the given or canonical key."""
+    push_lock = PushLock(
+        address=address,
+        key=key,
+        key_index=1,
+        always_connected=always_connected,
+        **kwargs,
+    )
+    push_lock._name = "Test Lock"
+    return push_lock
+
+
+def _advertisement(manufacturer_data: dict[int, bytes]) -> AdvertisementData:
+    """An advertisement carrying the given manufacturer payloads."""
+    return AdvertisementData(
+        local_name="Test Lock",
+        service_data={},
+        service_uuids=[],
+        rssi=-50,
+        manufacturer_data=manufacturer_data,
+        platform_data=(),
+        tx_power=0,
+    )
+
+
+def _failure_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and message of each record at WARNING or above or naming a failure."""
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ]
+
+
+def _mocked_lock_push_lock() -> tuple[PushLock, MagicMock]:
+    """A running PushLock whose connected Lock is a mock."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:30", always_connected=False)
+    push_lock._running = True
+    lock = MagicMock()
+    lock.get_status = AsyncMock()
+    return push_lock, _idle_link(lock)
+
+
+# The GetLogError (0x80) reply captured from a Yale lock, which ends the log.
+_GET_LOG_ERROR = bytes.fromhex("bb2d00de800200009aa176a3a8a176a30200")
+
+
+def _recorder(received: list[tuple[bytes, bool]]) -> LogRecordCallback:
+    """A log record callback that keeps each record with its backlog flag."""
+
+    async def keep(record: LogRecord, backlog: bool) -> None:
+        received.append((record.raw, backlog))
+
+    return keep
+
+
+def _register_recorder(push_lock: PushLock) -> list[tuple[bytes, bool]]:
+    """Register a recorder on push_lock and return the list it records into."""
+    received: list[tuple[bytes, bool]] = []
+    push_lock.register_log_record_callback(_recorder(received))
+    return received
+
+
+def _ready_to_drain(push_lock: PushLock) -> None:
+    """Set push_lock running so a cycle sends only the always-connected status poll."""
+    push_lock._lock_info = TEST_LOCK_INFO
+    push_lock._running = True
+    push_lock._advertisement_data = _advertisement({})
+    push_lock._seen_this_session.update({LockStatus, DoorStatus, BatteryState})
+    push_lock._next_battery_refresh_time = time.monotonic() + 100_000
+
+
+def _mock_link(
+    push_lock: PushLock, replies: list[Any], count: int | None = None
+) -> MagicMock:
+    """Connect push_lock to a mock Lock whose GetLog answers replies; return it."""
+    mock_lock = MagicMock(is_connected=True)
+    mock_lock.get_log = AsyncMock(side_effect=replies)
+    mock_lock.unread_event_count = AsyncMock(return_value=count or 0)
+    mock_lock.disconnect = AsyncMock()
+    if count is None:
+        push_lock._activity_drain._backlog_remaining = 0
+    push_lock._client = mock_lock
+    return mock_lock
+
+
+def _activity_push_lock(
+    replies: list[Any],
+    *,
+    count: int | None = None,
+    always_connected: bool = False,
+) -> tuple[PushLock, MagicMock, list[tuple[bytes, bool]]]:
+    """A running PushLock on a connected mock Lock, with one log record callback.
+
+    Each GetLog answers the next item of replies, and an exception there is
+    raised. With count, the backlog the registration armed stays armed and the
+    count read answers count; without, no backlog is left and the count is 0.
+    No drain has started.
+    """
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:ff", always_connected=always_connected)
+    # Registered before the lock is up, so no drain starts here.
+    received = _register_recorder(push_lock)
+    _ready_to_drain(push_lock)
+    return push_lock, _mock_link(push_lock, replies, count), received
+
+
+async def _drained(push_lock: PushLock) -> None:
+    """Wait for the drain task, if one has started, to end."""
+    if (task := push_lock._activity_drain._task) is not None:
+        await asyncio.wait({task})
+
+
+async def _run_update(push_lock: PushLock, mock_lock: Lock | MagicMock) -> None:
+    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
+        await push_lock._update()
+
+
+async def _update_and_drain(push_lock: PushLock, mock_lock: Lock | MagicMock) -> None:
+    """Run one update cycle, then wait for a drain it started to end."""
+    await _run_update(push_lock, mock_lock)
+    await _drained(push_lock)
+
+
+async def _loop_clock_moves_on(seconds: float) -> None:
+    """Run every event loop timer due within seconds from now, with no real wait."""
+    loop = asyncio.get_running_loop()
+    passed = asyncio.Event()
+    loop.call_later(seconds, passed.set)
+    real_time = loop.time
+    with patch.object(loop, "time", lambda: real_time() + seconds):
+        await asyncio.wait_for(passed.wait(), 1)
+
+
+def _operational_push_lock(
+    address: str = "aa:bb:cc:dd:ee:50",
+    *,
+    always_connected: bool = False,
+    options: dict[str, bool | None] | None = None,
+) -> PushLock:
+    """A running lock, configured with options when given, ready to operate."""
+    push_lock = _named_push_lock(address, always_connected=always_connected)
+    if options is not None:
+        push_lock.configure(options)
+    push_lock._lock_info = TEST_LOCK_INFO
+    push_lock._running = True
+    push_lock._advertisement_data = _advertisement({})
+    return push_lock
+
+
+def _known_state(
+    lock: LockStatus,
+    door: DoorStatus = DoorStatus.CLOSED,
+    secure: LockStatus = LockStatus.UNLOCKED,
+) -> LockState:
+    """A LockState holding the given lock, door, and secure statuses only."""
+    return LockState(
+        lock=lock,
+        door=door,
+        battery=None,
+        auth=None,
+        secure=secure,
+    )
+
+
+@contextmanager
+def _patched_host_clock(start: float) -> Iterator[list[float]]:
+    """Patch the lock's and session's clocks to one cell, which a wait moves on."""
+    clock = [start]
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        clock[0] += max(delay, 0.0)
+        await real_sleep(0)
+
+    with (
+        patch("yalexs_ble.lock.time", lambda: clock[0]),
+        patch("yalexs_ble.session.time", lambda: clock[0]),
+        patch("yalexs_ble.session.monotonic", lambda: clock[0]),
+        patch("yalexs_ble.session.asyncio.sleep", sleep),
+    ):
+        yield clock
+
+
+@contextmanager
+def _loop_errors() -> Iterator[list[dict[str, Any]]]:
+    """Yield the contexts the running loop's exception handler gets in the block.
+
+    Garbage is collected at the block's end, so a task whose error was never
+    retrieved is reported.
+    """
+    loop = asyncio.get_running_loop()
+    contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+    try:
+        yield contexts
+    finally:
+        gc.collect()
+        loop.set_exception_handler(None)
+
+
+def _write_delivering(
+    session: Session,
+    frames: Sequence[bytes | bytearray],
+    error: BaseException | None = None,
+) -> Callable[..., None]:
+    """Build a write that delivers frames and then returns or fails."""
+
+    def _write(*_: object) -> None:
+        for frame in frames:
+            session._notify(0, bytearray(frame))
+        if error is not None:
+            raise error
+
+    return _write
+
+
+def _write_returning_first(
+    session: Session, frames: Sequence[bytes | bytearray]
+) -> Callable[..., None]:
+    """Build a write whose frames are handled on the loop turn after it returns."""
+
+    def _write(*_: object) -> None:
+        loop = asyncio.get_running_loop()
+        for frame in frames:
+            loop.call_soon(session._notify, 0, bytearray(frame))
+
+    return _write
+
+
+def _idle_link(lock: MagicMock) -> MagicMock:
+    """Give a mock link a session whose latest frame was just written."""
+    lock.session.time_since_last_write.return_value = 0.0
+    return lock
+
+
 _BAD_KEYCODE_SLOTS = [
     (
         -1,

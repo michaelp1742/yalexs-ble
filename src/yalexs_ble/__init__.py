@@ -59,6 +59,7 @@ from .const import (
     LockState,
     LockStatus,
     LogType,
+    Magic,
     MatterEventType,
     MatterRegistrationStatus,
     OpCode,
@@ -71,7 +72,8 @@ from .const import (
     TamperType,
     YaleXSBLEDiscovery,
 )
-from .lock import Lock
+from .lease import LEASE_MAX_TIME, LEASE_WATCHDOG, LeasedLock, LeaseEndedError
+from .lock import Lock, response_matcher
 from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
@@ -80,6 +82,7 @@ from .session import (
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
+    ResponseError,
     ResultUnknownError,
     UnityParameterError,
     YaleXSBLEError,
@@ -97,6 +100,8 @@ __version__ = "10.0.0"
 
 __all__ = [
     "GET_LOG_ERROR_DIRTY_BIT",
+    "LEASE_MAX_TIME",
+    "LEASE_WATCHDOG",
     "LOG_TYPE_GET_LOG_ERROR",
     "MANUAL_INTERVENTION_STATUSES",
     "AllCodesDeleted",
@@ -136,6 +141,8 @@ __all__ = [
     "KeypadInfo",
     "KeypadOpen",
     "KeypadWrongCode",
+    "LeaseEndedError",
+    "LeasedLock",
     "LocalEventNotification",
     "Lock",
     "LockCred",
@@ -151,6 +158,7 @@ __all__ = [
     "LockStatus",
     "LogRecord",
     "LogType",
+    "Magic",
     "MatterEvent",
     "MatterEventType",
     "MatterMessage",
@@ -165,6 +173,7 @@ __all__ = [
     "OutOfScheduleType",
     "ProductMessage",
     "PushLock",
+    "ResponseError",
     "ResultUnknownError",
     "RtcWrite",
     "StatusReply",
@@ -179,6 +188,7 @@ __all__ = [
     "local_name_is_unique",
     "local_name_to_serial",
     "parse_log_event_packet",
+    "response_matcher",
     "serial_to_local_name",
     "unique_id_from_device_adv",
     "unique_id_from_local_name_address",

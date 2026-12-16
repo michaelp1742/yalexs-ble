@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import gc
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -29,12 +28,14 @@ from tests.helpers import (
     ZONE_PAYLOAD,
     ZONE_PAYLOAD_BAD_ARGUMENTS,
     ZONE_REPLY,
+    _loop_errors,
     bb_frame,
     call_method,
     checksummed,
     connected_client,
     keycode_reply,
     no_message_and_message,
+    spin_until,
     unity_frame,
     with_bad_checksum,
     with_checksum,
@@ -58,11 +59,18 @@ from yalexs_ble.const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    Magic,
     OpCode,
     OperationError,
     RtcWrite,
     StatusReply,
     StatusType,
+)
+from yalexs_ble.lease import (
+    LEASE_MAX_TIME,
+    LEASE_WATCHDOG,
+    LeasedLock,
+    LeaseEndedError,
 )
 from yalexs_ble.lock import (
     AA_BATTERY_VOLTAGE_TO_PERCENTAGE,
@@ -75,6 +83,7 @@ from yalexs_ble.lock import (
     _parameter_response_matcher,
     _poll_response_matcher,
     convert_voltage_to_percentage,
+    response_matcher,
 )
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
@@ -86,6 +95,7 @@ from yalexs_ble.session import (
     OperationFailedError,
     OperationIncompleteError,
     OperationProgress,
+    ResponseError,
     ResultUnknownError,
     Session,
     UnityParameterError,
@@ -1823,13 +1833,329 @@ def test_operation_response_matcher_matches_only_its_opcode() -> None:
     assert not matches(bytes.fromhex("bb0a0000000000000000"))
 
 
-async def _spin_until(predicate: Callable[[], bool]) -> None:
-    """Yield to the event loop until predicate() holds (bounded)."""
-    for _ in range(1000):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("condition was never reached")
+def test_response_matcher_takes_only_a_response_frame_with_its_opcode() -> None:
+    """With magic not given, the matcher takes 0xBB and the opcode only."""
+    matches = response_matcher(0x0A)
+
+    assert matches(with_checksum("bb0a00000000000000000000000000000200"))
+    assert not matches(with_checksum("aa0a00000000000000000000000000000200"))
+    assert not matches(with_checksum("ee0a00000000000000000000000000000200"))
+    assert not matches(with_checksum("bb0b00000000000000000000000000000200"))
+
+
+@pytest.mark.parametrize("min_length", [2, 16, RESPONSE_FRAME_LEN])
+def test_response_matcher_takes_a_frame_of_at_least_its_least_length(
+    min_length: int,
+) -> None:
+    """A frame one byte shorter than min_length is not taken."""
+    matches = response_matcher(0x0A, min_length=min_length)
+    frame = with_checksum("bb0a00000000000000000000000000000200")
+
+    assert matches(frame[:min_length])
+    assert not matches(frame[: min_length - 1])
+
+
+@pytest.mark.parametrize(
+    ("field", "taken", "refused"),
+    [
+        pytest.param(
+            {"value": 0x0F},
+            ["bb0200000f", "bb0200000fff"],
+            ["bb0200000e", "bb020000"],
+            id="one-byte-at-byte-4",
+        ),
+        pytest.param(
+            {"length": 2, "value": 0x1234},
+            ["bb0200003412"],
+            ["bb0200001234", "bb0200003413", "bb02000034"],
+            id="two-bytes-little-endian-at-bytes-4-to-5",
+        ),
+        pytest.param(
+            {"length": 2, "value": 0},
+            ["bb0200000000"],
+            ["bb02000000"],
+            id="a-zero-field-cut-short-by-the-frame-end",
+        ),
+    ],
+)
+def test_response_matcher_takes_a_frame_whose_field_equals_the_value(
+    field: dict[str, Any], taken: list[str], refused: list[str]
+) -> None:
+    """The field must also be in the frame and equal the value."""
+    matches = response_matcher(0x02, offset=0x04, **field)
+
+    assert all(matches(bytes.fromhex(frame)) for frame in taken)
+    assert not any(matches(bytes.fromhex(frame)) for frame in refused)
+
+
+@pytest.mark.parametrize(
+    ("magic", "taken"),
+    [
+        (Magic.ACKNOWLEDGE, {Magic.ACKNOWLEDGE}),
+        ((Magic.ACKNOWLEDGE, Magic.RESPONSE), {Magic.ACKNOWLEDGE, Magic.RESPONSE}),
+    ],
+)
+def test_response_matcher_takes_the_magic_it_is_given(
+    magic: Magic | tuple[Magic, ...], taken: set[Magic]
+) -> None:
+    """The matcher takes 0xAA, or 0xAA or 0xBB, at byte 0."""
+    matches = response_matcher(0x10, magic=magic)
+
+    assert {member for member in Magic if matches(bytes([member, 0x10]))} == taken
+
+
+@pytest.mark.parametrize(
+    ("refused", "accepted", "message"),
+    [
+        pytest.param(
+            {"offset": 0x04},
+            {"offset": 0x04, "value": 0},
+            "Field needs both offset and value: offset 4, value None",
+            id="an-offset-without-a-value",
+        ),
+        pytest.param(
+            {"value": 0},
+            {"offset": 0x04, "value": 0},
+            "Field needs both offset and value: offset None, value 0",
+            id="a-value-without-an-offset",
+        ),
+        pytest.param(
+            {"length": 2},
+            {"length": 1},
+            "Field length needs offset and value: length 2",
+            id="a-length-without-a-field",
+        ),
+        pytest.param(
+            {"opcode": -1},
+            {"opcode": 0},
+            "Opcode is not an unsigned one-byte value (0 to 0xFF): -1",
+            id="an-opcode-below-0",
+        ),
+        pytest.param(
+            {"opcode": 0x100},
+            {"opcode": 0xFF},
+            "Opcode is not an unsigned one-byte value (0 to 0xFF): 256",
+            id="an-opcode-above-0xff",
+        ),
+        pytest.param(
+            {"magic": ()},
+            {"magic": (Magic.RESPONSE,)},
+            "Magic tuple is empty: ()",
+            id="an-empty-magic-tuple",
+        ),
+        pytest.param(
+            {"magic": [Magic.ACKNOWLEDGE, Magic.RESPONSE]},
+            {"magic": (Magic.ACKNOWLEDGE, Magic.RESPONSE)},
+            "Magic is not a Magic member or a tuple of members: "
+            "[<Magic.ACKNOWLEDGE: 170>, <Magic.RESPONSE: 187>]",
+            id="a-magic-list",
+        ),
+        pytest.param(
+            {"magic": 0xBB},
+            {"magic": Magic.RESPONSE},
+            "Magic is not a Magic member or a tuple of members: 187",
+            id="a-plain-int-equal-to-a-member",
+        ),
+        pytest.param(
+            {"magic": 0x1BB},
+            {"magic": Magic.RESPONSE},
+            "Magic is not a Magic member or a tuple of members: 443",
+            id="an-int-that-is-no-member",
+        ),
+        pytest.param(
+            {"magic": (Magic.ACKNOWLEDGE, 0xBB)},
+            {"magic": (Magic.ACKNOWLEDGE, Magic.RESPONSE)},
+            "Magic is not a Magic member or a tuple of members: "
+            "(<Magic.ACKNOWLEDGE: 170>, 187)",
+            id="a-magic-tuple-holding-a-plain-int",
+        ),
+        pytest.param(
+            {"offset": 0x04, "length": 0, "value": 0},
+            {"offset": 0x04, "length": 1, "value": 0},
+            "Field length is below 1: 0",
+            id="a-length-below-1",
+        ),
+        pytest.param(
+            {"offset": -1, "value": 0},
+            {"offset": 0, "value": 0},
+            "Field outside the frame's 18 bytes: offset -1, length 1",
+            id="a-negative-offset",
+        ),
+        pytest.param(
+            {"offset": 17, "length": 2, "value": 0},
+            {"offset": 16, "length": 2, "value": 0},
+            "Field outside the frame's 18 bytes: offset 17, length 2",
+            id="a-field-ending-past-byte-18",
+        ),
+        pytest.param(
+            {"offset": 0x04, "value": -1},
+            {"offset": 0x04, "value": 0},
+            "Field value is not an unsigned 1-byte value (0 to 0xFF): -1",
+            id="a-value-below-0",
+        ),
+        pytest.param(
+            {"offset": 0x04, "value": 0x100},
+            {"offset": 0x04, "value": 0xFF},
+            "Field value is not an unsigned 1-byte value (0 to 0xFF): 256",
+            id="a-value-above-one-byte",
+        ),
+        pytest.param(
+            {"offset": 0x04, "length": 2, "value": 0x10000},
+            {"offset": 0x04, "length": 2, "value": 0xFFFF},
+            "Field value is not an unsigned 2-byte value (0 to 0xFFFF): 65536",
+            id="a-value-above-two-bytes",
+        ),
+        pytest.param(
+            {"min_length": 1},
+            {"min_length": 2},
+            "Least frame length out of range (2 to 18): 1",
+            id="a-min-length-below-2",
+        ),
+        pytest.param(
+            {"offset": 0x04, "value": 0, "min_length": 4},
+            {"offset": 0x04, "value": 0, "min_length": 5},
+            "Least frame length out of range (5 to 18): 4",
+            id="a-min-length-below-the-field-end",
+        ),
+        pytest.param(
+            {"offset": 0, "value": 0xBB, "min_length": 1},
+            {"offset": 0, "value": 0xBB, "min_length": 2},
+            "Least frame length out of range (2 to 18): 1",
+            id="a-min-length-below-2-with-a-field-at-byte-0",
+        ),
+        pytest.param(
+            {"min_length": 19},
+            {"min_length": 18},
+            "Least frame length out of range (2 to 18): 19",
+            id="a-min-length-above-18",
+        ),
+    ],
+)
+def test_response_matcher_refuses_a_call_formed_wrongly(
+    refused: dict[str, Any], accepted: dict[str, Any], message: str
+) -> None:
+    """Each case raises ValueError, and its boundary value builds a matcher."""
+    with pytest.raises(ValueError) as excinfo:
+        response_matcher(**{"opcode": 0x02, **refused})
+
+    assert excinfo.type is ValueError
+    assert str(excinfo.value) == message
+    assert callable(response_matcher(**{"opcode": 0x02, **accepted}))
+
+
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        pytest.param(
+            {"opcode": True}, "Opcode has type bool, not int: True", id="a-bool-opcode"
+        ),
+        pytest.param(
+            {"opcode": 2.5},
+            "Opcode has type float, not int: 2.5",
+            id="a-non-whole-float-opcode",
+        ),
+        pytest.param(
+            {"offset": True, "value": 0},
+            "Field offset has type bool, not int: True",
+            id="a-bool-offset",
+        ),
+        pytest.param(
+            {"offset": 4.0, "value": 0},
+            "Field offset has type float, not int: 4.0",
+            id="a-float-offset",
+        ),
+        pytest.param(
+            {"length": True},
+            "Field length has type bool, not int: True",
+            id="a-bool-length",
+        ),
+        pytest.param(
+            {"offset": 4, "length": 1.0, "value": 0},
+            "Field length has type float, not int: 1.0",
+            id="a-float-length",
+        ),
+        pytest.param(
+            {"offset": 4, "value": True},
+            "Field value has type bool, not int: True",
+            id="a-bool-value",
+        ),
+        pytest.param(
+            {"offset": 4, "value": 0.0},
+            "Field value has type float, not int: 0.0",
+            id="a-float-value",
+        ),
+        pytest.param(
+            {"min_length": True},
+            "Least frame length has type bool, not int: True",
+            id="a-bool-min-length",
+        ),
+        pytest.param(
+            {"min_length": 16.0},
+            "Least frame length has type float, not int: 16.0",
+            id="a-float-min-length",
+        ),
+    ],
+)
+def test_response_matcher_refuses_an_argument_that_is_not_an_int(
+    refused: dict[str, Any], message: str
+) -> None:
+    """Each case raises TypeError when the matcher is built."""
+    with pytest.raises(TypeError) as excinfo:
+        response_matcher(**{"opcode": 0x02, **refused})
+
+    assert str(excinfo.value) == message
+
+
+def test_response_matcher_with_a_field_at_byte_0_takes_a_frame_from_2_bytes() -> None:
+    """With no min_length, a field at byte 0 leaves the least length at 2."""
+    matches = response_matcher(0x02, offset=0, value=0xBB)
+
+    assert matches(bytes([0xBB, 0x02]))
+    assert not matches(bytes([0xBB]))
+
+
+@pytest.mark.parametrize(
+    ("matches", "frame", "least"),
+    [
+        pytest.param(
+            _parameter_response_matcher(Commands.READSETTING.value, 0x28),
+            SETTINGS_READ_RESPONSE,
+            12,
+            id="parameter",
+        ),
+        pytest.param(
+            _poll_response_matcher(Commands.GETSTATUS.value, StatusType.BATTERY.value),
+            BATTERY_FRAME,
+            5,
+            id="poll",
+        ),
+        pytest.param(
+            _poll_response_matcher(Commands.GETLOG.value),
+            ACTIVITY_FRAME,
+            5,
+            id="poll-without-a-status-type",
+        ),
+        pytest.param(
+            _operation_response_matcher(0x0A),
+            with_checksum("bb0a00000000000000000000000000000200"),
+            16,
+            id="operation",
+        ),
+        pytest.param(_ack_matcher(0x0B, 0x04), SECUREMODE_ACK, 5, id="ack"),
+        pytest.param(
+            _first_reply_matcher(Commands.SETRTC.value),
+            CLOCK_WRITE_ACK,
+            2,
+            id="first-reply",
+        ),
+    ],
+)
+def test_each_builder_takes_a_frame_from_its_least_length(
+    matches: Callable[[bytes], bool], frame: bytes, least: int
+) -> None:
+    """Each builder takes a frame of its least length, not one byte shorter."""
+    assert matches(frame[:least])
+    assert not matches(frame[: least - 1])
 
 
 def _make_connected_lock_with_session(
@@ -1906,7 +2232,7 @@ async def _drive_operation(
     events: list[str] = []
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         if before_ack is not None:
             session._notify(0, bytearray(before_ack))
             assert session._ack_future is not None, "taken for the acknowledgment"
@@ -2088,12 +2414,19 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
     [
         ("Commands", Commands),
         ("ExchangeTimes", ExchangeTimes),
+        ("LEASE_MAX_TIME", LEASE_MAX_TIME),
+        ("LEASE_WATCHDOG", LEASE_WATCHDOG),
+        ("LeaseEndedError", LeaseEndedError),
+        ("LeasedLock", LeasedLock),
+        ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
+        ("ResponseError", ResponseError),
         ("ResultUnknownError", ResultUnknownError),
         ("RtcWrite", RtcWrite),
         ("StatusReply", StatusReply),
         ("StatusType", StatusType),
+        ("response_matcher", response_matcher),
     ],
 )
 def test_a_public_name_is_reachable_from_the_package_root(
@@ -2117,7 +2450,7 @@ async def test_force_lock_failure_op_response_raises_operation_failed(
     assert session is not None
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         session._notify(0, bytearray(LOCK_ACK))
         await asyncio.sleep(0)
         session._notify(
@@ -2147,7 +2480,7 @@ async def test_a_failure_after_our_op_response_logs_at_warning(
     assert session is not None
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         session._notify(0, bytearray(LOCK_ACK))
         await asyncio.sleep(0)
         session._notify(0, bytearray(_op_response_frame(Commands.LOCK)))
@@ -3114,8 +3447,6 @@ async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
     """The reply completes the call, and the re-send's failed prepare is not logged."""
     lock, session = _connected_lock()
     loop = asyncio.get_running_loop()
-    unhandled: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
 
     async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
         session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
@@ -3124,11 +3455,8 @@ async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
 
     session.client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
 
-    try:
+    with _loop_errors() as unhandled:
         rtc_write = await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
-        gc.collect()
-    finally:
-        loop.set_exception_handler(None)
 
     assert rtc_write.second == 0xFFFFFFFF
     assert session.client.write_gatt_char.await_count == 1

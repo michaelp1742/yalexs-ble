@@ -25,6 +25,7 @@ from .const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
     MECHANICAL_OPERATION_ERRORS,
     MODEL_NUMBER_CHARACTERISTIC,
+    RESPONSE_FRAME_LEN,
     SERIAL_NUMBER_CHARACTERISTIC,
     VALUE_TO_DOOR_STATUS,
     VALUE_TO_LOCK_STATUS,
@@ -36,6 +37,7 @@ from .const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    Magic,
     OperationError,
     RtcWrite,
     StatusReply,
@@ -127,29 +129,89 @@ def convert_voltage_to_percentage(voltage: float) -> int:
     return AA_BATTERY_VOLTAGE_MAP[AA_BATTERY_VOLTAGE_LIST[pos]]
 
 
-def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes], bool]:
-    """Match the 0xBB reply with a command's opcode at byte 1 and its id at byte 4.
+def response_matcher(
+    opcode: int,
+    *,
+    magic: Magic | tuple[Magic, ...] = Magic.RESPONSE,
+    offset: int | None = None,
+    length: int = 1,
+    value: int | None = None,
+    min_length: int | None = None,
+) -> Callable[[bytes], bool]:
+    """Return a matcher for a frame with magic at byte 0 and opcode at byte 1.
 
-    A command's 0xAA acknowledgment, which may precede the response, is not
-    matched: its value field holds zero on a read and the written value on a
-    write.
+    offset, length and value name one field, read little-endian, that must also equal
+    value. min_length defaults to the bytes the match reads. Raises TypeError for a
+    bool or a non-int opcode, offset, length, value or min_length, and ValueError for a
+    call formed wrongly.
     """
+    magics = magic if isinstance(magic, tuple) else (magic,)
+    _validate_unsigned(opcode, 1, "Opcode")
+    _validate_int(length, "Field length")
+    if offset is not None:
+        _validate_int(offset, "Field offset")
+    if value is not None:
+        _validate_int(value, "Field value")
+    if min_length is not None:
+        _validate_int(min_length, "Least frame length")
+    if (offset is None) != (value is None):
+        raise ValueError(
+            f"Field needs both offset and value: offset {offset}, value {value}"
+        )
+    if offset is None and length != 1:
+        raise ValueError(f"Field length needs offset and value: length {length}")
+    if not magics:
+        raise ValueError(f"Magic tuple is empty: {magic}")
+    if not all(isinstance(member, Magic) for member in magics):
+        raise ValueError(f"Magic is not a Magic member or a tuple of members: {magic}")
+    if length < 1:
+        raise ValueError(f"Field length is below 1: {length}")
+    end = None if offset is None else offset + length
+    least = 0x02 if end is None else max(0x02, end)
+    if offset is not None and not 0 <= offset <= RESPONSE_FRAME_LEN - length:
+        raise ValueError(
+            f"Field outside the frame's {RESPONSE_FRAME_LEN} bytes: "
+            f"offset {offset}, length {length}"
+        )
+    if value is not None and not 0 <= value < 1 << 8 * length:
+        raise ValueError(
+            f"Field value is not an unsigned {length}-byte value "
+            f"(0 to 0x{(1 << 8 * length) - 1:X}): {value}"
+        )
+    if min_length is None:
+        min_length = least
+    elif not least <= min_length <= RESPONSE_FRAME_LEN:
+        raise ValueError(
+            f"Least frame length out of range ({least} to {RESPONSE_FRAME_LEN}): "
+            f"{min_length}"
+        )
+    field = None if value is None else value.to_bytes(length, "little")
 
     def matches(data: bytes) -> bool:
         return (
-            len(data) >= 0x0C
-            and data[0x00] == 0xBB
+            len(data) >= min_length
+            and data[0x00] in magics
             and data[0x01] == opcode
-            and data[0x04] == parameter
+            and (field is None or data[offset:end] == field)
         )
 
     return matches
 
 
+def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes], bool]:
+    """Match the Magic.RESPONSE reply with a command's opcode at byte 1.
+
+    The reply also has the command's id at byte 4. A command's acknowledgment
+    (Magic.ACKNOWLEDGE), which may precede the response, is not matched: its value
+    field holds zero on a read and the written value on a write.
+    """
+    return response_matcher(opcode, offset=0x04, value=parameter, min_length=0x0C)
+
+
 def _poll_response_matcher(
     opcode: int, subtype: int | None = None
 ) -> Callable[[bytes], bool]:
-    """Match the 0xBB frame answering one status poll.
+    """Match the Magic.RESPONSE frame answering one status poll.
 
     An answer carries the polled opcode in byte[1] and declares its own status
     type in byte[4], which the poll compares against the one it asked for.
@@ -164,22 +226,11 @@ def _poll_response_matcher(
     type in byte[4] rather than a status type, so it matches on the opcode
     alone; an acknowledgment carries back the request's own byte[4], which is
     zero for that command and reads as a lock operation record, so requiring
-    the 0xBB frame keeps an acknowledgment from being returned as a record.
+    the Magic.RESPONSE frame keeps an acknowledgment from being returned as a record.
     """
-
-    def matches(data: bytes) -> bool:
-        return (
-            # The session gates every payload to a full frame ahead of decrypt,
-            # so this length check is unreachable through it. It is the
-            # matcher's own floor, for a caller with no session behind it, and
-            # it covers the highest byte the match reads, the subtype at 0x04.
-            len(data) > 0x04
-            and data[0x00] == 0xBB
-            and data[0x01] == opcode
-            and (subtype is None or data[0x04] == subtype)
-        )
-
-    return matches
+    if subtype is None:
+        return response_matcher(opcode, min_length=0x05)
+    return response_matcher(opcode, offset=0x04, value=subtype)
 
 
 # Opcodes whose frames carry no lock state; their results go to the waiting command.
@@ -206,7 +257,7 @@ KEYCODE_CREDENTIAL_PIN = 0x00
 KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
 # Every credential type, and the type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
-# Result code of a 0xBB op-response or keycode result.
+# Result code of a Magic.RESPONSE op-response or keycode result.
 RESULT_BYTE = 0x0F
 
 
@@ -296,6 +347,14 @@ def _validate_int(value: object, name: str) -> int:
     return value
 
 
+def _validate_int_or_float(value: object, name: str) -> float:
+    """Return value, or raise TypeError for a bool or a value that is not an int or
+    float."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _type_error(name, value, "int or float")
+    return value
+
+
 def _validate_unsigned(value: object, length: int, name: str) -> None:
     """Raise TypeError for a bool or a non-int, and ValueError for a value outside
     length unsigned bytes."""
@@ -334,9 +393,7 @@ def validate_rtc_timestamp(timestamp: int) -> None:
 
 def validate_rtc_offset(offset: float) -> None:
     """Raise TypeError or ValueError for an offset sync_rtc does not accept."""
-    if isinstance(offset, bool) or not isinstance(offset, int | float):
-        raise _type_error("Clock offset", offset, "int or float")
-    if not math.isfinite(offset):
+    if not math.isfinite(_validate_int_or_float(offset, "Clock offset")):
         raise ValueError(f"Clock offset is not finite: {offset}")
 
 
@@ -349,42 +406,30 @@ def validate_timezone_info(payload: bytes | bytearray) -> None:
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
-    """Match the acknowledgment (0xAA + opcode + operation byte) of a command.
+    """Match a command's acknowledgment (Magic.ACKNOWLEDGE + opcode + operation byte).
 
     The operation byte tells a securemode acknowledgment from a plain lock's.
     """
-
-    def _matches(data: bytes) -> bool:
-        return (
-            len(data) > 0x04
-            and data[0x00] == 0xAA
-            and data[0x01] == opcode
-            and data[0x04] == operation_byte
-        )
-
-    return _matches
+    return response_matcher(
+        opcode, magic=Magic.ACKNOWLEDGE, offset=0x04, value=operation_byte
+    )
 
 
 def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
-    """Match the 0xBB result frame for opcode; the floor admits the result byte.
+    """Match the Magic.RESPONSE result frame for opcode.
 
-    The operation byte is not matched: a securemode command carries 0x04 there
-    and its op-response carries 0x00.
+    The floor admits the result byte. The operation byte is not matched: a
+    securemode command has 0x04 there and its op-response has 0x00.
     """
-
-    def _matches(data: bytes) -> bool:
-        return len(data) > RESULT_BYTE and data[0x00] == 0xBB and data[0x01] == opcode
-
-    return _matches
+    return response_matcher(opcode, min_length=RESULT_BYTE + 1)
 
 
 def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
-    """Match an 0xAA or 0xBB frame whose byte 1 is opcode, whatever byte 4 holds."""
+    """Match a Magic.ACKNOWLEDGE or Magic.RESPONSE frame whose byte 1 is opcode.
 
-    def _matches(data: bytes) -> bool:
-        return len(data) > 0x01 and data[0x00] in (0xAA, 0xBB) and data[0x01] == opcode
-
-    return _matches
+    Byte 4 is not matched, whatever it holds.
+    """
+    return response_matcher(opcode, magic=(Magic.ACKNOWLEDGE, Magic.RESPONSE))
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
@@ -413,6 +458,8 @@ class Lock:
         self.is_secure = False
         self._lock = asyncio.Lock()
         self._lock_info = info
+        # Set while a lease holds the lock, whose frames are the holder's traffic.
+        self._leased = False
         self.client: BleakClientWithServiceCache | None = None
         self._state_callback = state_callback
         # Called on every LOCK/UNLOCK op-response, ours or not.
@@ -535,10 +582,13 @@ class Lock:
         raise BleakError(f"Missing characteristic {char_uuid}")
 
     def _parse_state(self, state: bytes) -> Iterable[LockStateValue] | None:
-        if state[0] in (0xAA, 0xBB) and state[1] in NO_STATE_OPCODES:
+        if (
+            state[0] in (Magic.ACKNOWLEDGE, Magic.RESPONSE)
+            and state[1] in NO_STATE_OPCODES
+        ):
             return ()  # Answered to the waiting command; carries no state
-        if state[0] == 0xBB:
-            # Op-response for LOCK/UNLOCK (0xBB + 0x0A/0x0B), emitted when the
+        if state[0] == Magic.RESPONSE:
+            # Op-response for LOCK/UNLOCK (Magic.RESPONSE + 0x0A/0x0B), emitted when the
             # motor stops. The operation result is byte[15]: 0x00 = success,
             # any non-zero = failure (0x1E-0x23 = MECH_* motor stall / jam).
             if (
@@ -582,11 +632,11 @@ class Lock:
                 # Any other status type holds no lock state, so the reply
                 # publishes nothing; the call waiting for it returns its value.
                 return ()
-        elif state[0] == 0xAA and state[1] in (
+        elif state[0] == Magic.ACKNOWLEDGE and state[1] in (
             Commands.UNLOCK.value,
             Commands.LOCK.value,
         ):
-            return ()  # Operation ack; state arrives in the 0xBB op-response
+            return ()  # Operation ack; state arrives in the Magic.RESPONSE op-response
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
@@ -595,7 +645,12 @@ class Lock:
         parsed_state = self._parse_state(state)
         if parsed_state is None:
             # Unrecognized frame - surface it for diagnosis.
-            _LOGGER.info("%s: Unknown state: %s", self.name, state.hex())
+            _LOGGER.log(
+                logging.DEBUG if self._leased else logging.INFO,
+                "%s: Unknown state: %s",
+                self.name,
+                state.hex(),
+            )
         elif parsed_state:
             # Non-empty iterable - emit the state(s) to the consumer.
             self._state_callback(parsed_state)

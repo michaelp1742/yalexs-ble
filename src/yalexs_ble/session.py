@@ -25,6 +25,7 @@ from .const import (
     WRITE_CHARACTERISTIC,
     Commands,
     ExchangeTimes,
+    Magic,
     OperationError,
 )
 
@@ -41,6 +42,9 @@ ACK_TIMEOUT = 8.0
 
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
+
+# Nop, the command the lock does not answer.
+_NOP = 0x22
 
 
 async def _disconnect_client(
@@ -195,6 +199,9 @@ class Session:
         # When set, only a matching frame resolves the pending future; other
         # valid frames still reach the state callback and the wait continues.
         self._notify_matcher: Callable[[bytes], bool] | None = None
+        # The error a caller's matcher raised in the open exchange, kept apart from the
+        # session's own.
+        self._matcher_error: Exception | None = None
         # Acknowledgment wait of a staged operation; armed with the response
         # future before the write.
         self._ack_future: asyncio.Future[bytes] | None = None
@@ -212,6 +219,10 @@ class Session:
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
         self._disconnect_task: asyncio.Task[None] | None = None
+        # Held from each frame's encryption to its write; a Nop takes only this
+        # lock, so it is written in order while a command waits for its reply.
+        self._frame_writes = asyncio.Lock()
+        self._last_write_time = monotonic()
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -246,7 +257,7 @@ class Session:
 
     def build_command(self, opcode: int) -> bytearray:
         cmd = bytearray(RESPONSE_FRAME_LEN)
-        cmd[0x00] = 0xEE
+        cmd[0x00] = Magic.COMMAND
         cmd[0x01] = opcode
         cmd[0x10] = 0x02
         return cmd
@@ -268,7 +279,7 @@ class Session:
                 f"in frame {response.hex()}"
             )
 
-        if response[0x00] != 0xBB and response[0x00] != 0xAA:
+        if response[0x00] not in (Magic.RESPONSE, Magic.ACKNOWLEDGE):
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
@@ -400,13 +411,21 @@ class Session:
             return
         if self._notify_future is None:
             return
-        if self._notify_matcher is not None and not self._notify_matcher(
-            decrypted_data
-        ):
+        try:
+            answers = self._notify_matcher is None or self._notify_matcher(
+                decrypted_data
+            )
+        except Exception as err:
+            # A caller's matcher may raise: its error ends the wait, not the callback.
+            self._matcher_error = err
+            if (future := self._disarm_wait()) is not None and not future.done():
+                future.set_exception(err)
+            return
+        if not answers:
             # A valid frame, but not the answer this command is waiting for
-            # (for example the 0xAA acknowledgment that precedes a settings response).
-            # It has already been passed to the state callback above; keep the
-            # future armed for the real answer.
+            # (for example the Magic.ACKNOWLEDGE frame that precedes a settings
+            # response). It has already been passed to the state callback
+            # above; keep the future armed for the real answer.
             _LOGGER.debug(
                 "%s: Response is not the awaited frame, waiting for next one",
                 self.name,
@@ -429,6 +448,25 @@ class Session:
         if (future := self._disarm_wait()) is not None and not future.done():
             future.set_result(decrypted_data)
 
+    def time_since_last_write(self) -> float:
+        """Return the seconds since the latest frame written or the session's start."""
+        return monotonic() - self._last_write_time
+
+    async def write_nop(self, wanted: Callable[[], bool]) -> None:
+        """After the cooldown, write a Nop as an ATT Write Command if wanted() holds.
+
+        wanted() is asked once no other frame is being written.
+        """
+        await self._wait_for_cooldown()
+        command = self.build_command(_NOP)
+        self._write_checksum(command)
+        async with self._frame_writes:
+            if not wanted():
+                return
+            # The Nop has no reply wait to bound a write that does not return.
+            async with util.asyncio_timeout(RESPONSE_TIMEOUT):
+                await self._write_frame(command, "Nop", response=False)
+
     async def _write_command(
         self,
         command: bytearray,
@@ -437,10 +475,30 @@ class Session:
         closing_write: bool = False,
         progress: OperationProgress | None = None,
     ) -> None:
-        """Encrypt the command and write it.
+        """Write the command as an ATT Write Request while holding _frame_writes."""
+        async with self._frame_writes:
+            await self._write_frame(
+                command,
+                command_name,
+                response=True,
+                closing_write=closing_write,
+                progress=progress,
+            )
 
-        A write that fails ends the link, unless closing_write is set.
+    async def _write_frame(
+        self,
+        command: bytearray,
+        command_name: str,
+        *,
+        response: bool,
+        closing_write: bool = False,
+        progress: OperationProgress | None = None,
+    ) -> None:
+        """Encrypt the command and write it while _frame_writes is held.
+
+        The link is checked here, so a frame that waited for a failed write is refused.
         """
+        self._check_link_for_write()
         if self._closing.is_set() and not closing_write:
             raise DisconnectedError(f"{self.name}: closing")
         if progress is not None:
@@ -457,8 +515,11 @@ class Session:
             self.write_characteristic,
             frame.hex(),
         )
+        self._last_write_time = monotonic()
         try:
-            await self.client.write_gatt_char(self.write_characteristic, frame, True)
+            await self.client.write_gatt_char(
+                self.write_characteristic, frame, response
+            )
         except BaseException:
             # The lock may not have received this frame, and on the plain session
             # the next frame would then decrypt at the lock to other bytes.
@@ -496,17 +557,20 @@ class Session:
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+        timeout: float = RESPONSE_TIMEOUT,
+        resend: bool = True,
     ) -> tuple[bytes, ExchangeTimes]:
         if prepare is not None:
             await prepare(command)
+        writes = 3 if resend else 1
         # The loop never exhausts: the last attempt re-raises, so the only
         # ways out are break and raise.
-        for attempt in range(3):  # pragma: no branch
+        for attempt in range(writes):  # pragma: no branch
             future = self.loop.create_future()
             self._notify_future = future
             self._notify_matcher = response_matcher
             try:
-                async with util.asyncio_timeout(RESPONSE_TIMEOUT):
+                async with util.asyncio_timeout(timeout):
                     if attempt:
                         await self._wait_for_cooldown(future)
                         if prepare is not None:
@@ -516,15 +580,14 @@ class Session:
                     if not future.done():
                         if prepare is not None:
                             self._write_checksum(command)
-                        self._check_link_for_write()
                         request_written = time()
                         await self._write_command(command, command_name)
                         _LOGGER.debug("%s: Waiting for response", self.name)
                     result = await future
                     reply_received = time()
                 break
-            except ResponseError:
-                if attempt == 2:
+            except ResponseError as err:
+                if attempt == writes - 1 or err is self._matcher_error:
                     raise
                 _LOGGER.debug("%s: Invalid response, retrying", self.name)
             finally:
@@ -762,8 +825,13 @@ class Session:
         response_matcher: Callable[[bytes], bool] | None = None,
         *,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+        timeout: float = RESPONSE_TIMEOUT,
+        resend: bool = True,
     ) -> tuple[bytes, ExchangeTimes]:
         """Execute command as execute() does; also return the times of its exchange.
+
+        timeout is the wait for the answer after each write, and with resend false
+        an invalid answer raises ResponseError after one write.
 
         prepare, when given, is awaited with the command after the cooldown and
         before its checksum is written, and with a copy of the command before each
@@ -774,13 +842,15 @@ class Session:
         try:
             async with self._command_scope(command), self._lock:
                 return await self._locked_write(
-                    command, command_name, response_matcher, prepare
+                    command, command_name, response_matcher, prepare, timeout, resend
                 )
         except BleakError as err:
-            self._raise_for_bleak_error(err)
+            if err is not self._matcher_error:
+                self._raise_for_bleak_error(err)
             raise
         finally:
             self._first_request = False
+            self._matcher_error = None
 
     async def write_without_reply(self, command: bytearray, command_name: str) -> None:
         """Write the close's command and await its ATT Write Response, not a frame."""
