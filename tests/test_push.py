@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import struct
+import sys
 import time
 from collections.abc import (
     Awaitable,
@@ -15,7 +16,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -33,6 +40,7 @@ import yalexs_ble
 from tests.esp_proxy import EspClient, EspProxy, esp_backend, esp_connections
 from tests.helpers import (
     _GET_LOG_ERROR,
+    _LOG_TIMES,
     CLOCK_CALL_BAD_ARGUMENTS,
     CLOCK_OFFSET_BAD_ARGUMENTS,
     CLOCK_TIMESTAMP_BAD_ARGUMENTS,
@@ -55,7 +63,6 @@ from tests.helpers import (
     _known_state,
     _loop_clock_moves_on,
     _loop_errors,
-    _mock_link,
     _named_push_lock,
     _operational_push_lock,
     _patched_host_clock,
@@ -63,6 +70,7 @@ from tests.helpers import (
     _recorder,
     _register_recorder,
     _run_update,
+    _timed,
     _update_and_drain,
     _write_delivering,
     _write_returning_first,
@@ -74,6 +82,7 @@ from tests.helpers import (
     unity_frame,
     with_checksum,
 )
+from yalexs_ble import activity_capture
 from yalexs_ble.activity_drain import (
     ACTIVITY_DRAIN_FAILURE_BACKOFF,
     ACTIVITY_DRAIN_FAILURE_THRESHOLD,
@@ -83,7 +92,7 @@ from yalexs_ble.activity_drain import (
     UNREAD_COUNT_LIMIT,
     LogRecordCallback,
 )
-from yalexs_ble.activity_log import BatteryInfo, LogRecord, parse_log_event_packet
+from yalexs_ble.activity_log import _parse_log_event_packet
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
     NEVER_TIME,
@@ -93,7 +102,6 @@ from yalexs_ble.const import (
     YALE_MFR_ID,
     AuthState,
     BatteryState,
-    Brand,
     Commands,
     DoorStatus,
     ExchangeTimes,
@@ -101,6 +109,7 @@ from yalexs_ble.const import (
     LockState,
     LockStateValue,
     LockStatus,
+    LogRead,
     OperationError,
     RtcWrite,
     StatusReply,
@@ -381,57 +390,6 @@ def test_battery_reporting(model: str, reporting: bool) -> None:
 )
 def test_door_sense(model: str, door_sense: bool) -> None:
     assert _lock_info(model).door_sense is door_sense
-
-
-@pytest.mark.parametrize(
-    ("model", "brand"),
-    [
-        ("ASL-03", Brand.AUGUST),
-        ("ASL-05", Brand.AUGUST),
-        ("SL-103-EU", Brand.YALE),
-        ("Yale Linus L2", Brand.YALE),
-        ("CERES", Brand.YALE),
-        ("MD-04I", Brand.YALE),
-        ("YUR/DEL/1/SIL", Brand.YALE),
-        # Seen under both brands: the Assure locks, their module, the smart safe.
-        ("MD-01", None),
-        ("YRSM-1", None),
-        ("AUGUST_MODEL_NUMBER_HERE", None),
-        ("", None),
-    ],
-)
-def test_lock_info_brand_is_certain_for_single_brand_models(
-    model: str, brand: Brand | None
-) -> None:
-    assert _lock_info(model).brand is brand
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("paired", "model", "brand"),
-    [
-        # Most locks in the field are August's.
-        (None, "YRD-256", Brand.AUGUST),
-        (Brand.YALE, "YRD-256", Brand.YALE),
-        (Brand.AUGUST, "YRD-256", Brand.AUGUST),
-        # A model sold under one brand outranks the pairing: an August lock
-        # moved into the Yale app still writes August's records.
-        (Brand.YALE, "ASL-03", Brand.AUGUST),
-        (Brand.AUGUST, "SL-103", Brand.YALE),
-        (None, None, Brand.AUGUST),
-        # A stored discovery hands the brand back as its value.
-        ("yale", "YRD-256", Brand.YALE),
-    ],
-)
-async def test_push_lock_brand_is_the_models_else_the_paired_else_august(
-    paired: Brand | str | None, model: str | None, brand: Brand
-) -> None:
-    push_lock = _named_push_lock(
-        "aa:bb:cc:dd:ee:60", always_connected=False, brand=paired
-    )
-    if model is not None:
-        push_lock._lock_info = _lock_info(model)
-    assert push_lock.brand is brand
 
 
 @pytest.mark.asyncio
@@ -4250,6 +4208,15 @@ def _answer_by_opcode_and_byte_4(
     return lambda command: answers.get((command[0x01], command[0x04]))
 
 
+def _keeper(received: list[LogRead]) -> LogRecordCallback:
+    """A log record callback that keeps each LogRead it receives."""
+
+    async def keep(read: LogRead) -> None:
+        received.append(read)
+
+    return keep
+
+
 def _drain_on_a_real_session(
     push_lock: PushLock, replies: Iterable[bytes]
 ) -> tuple[Lock, list[bytes]]:
@@ -4319,7 +4286,7 @@ def _due_on_a_clock(clock: list[float], log: list[tuple[float, bytes]]) -> bytes
 
 def _log_on_a_clock(clock: list[float], log: list[tuple[float, bytes]]) -> AsyncMock:
     """A GetLog mock answering each read with _due_on_a_clock over log."""
-    return AsyncMock(side_effect=lambda: _due_on_a_clock(clock, log))
+    return AsyncMock(side_effect=lambda: (_due_on_a_clock(clock, log), _LOG_TIMES))
 
 
 def _replies_on_a_clock(
@@ -4354,6 +4321,109 @@ async def _run_keep_alive(push_lock: PushLock, mock_lock: Lock | MagicMock) -> N
     with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
         push_lock._keep_alive()
         await asyncio.gather(*push_lock._background_tasks)
+
+
+@contextmanager
+def _no_decoder_called() -> Iterator[None]:
+    """Assert that _parse_log_event_packet is not called through any yalexs_ble module.
+
+    Only that function is watched: a direct call of a record class's decode is not seen.
+    """
+    with ExitStack() as stack:
+        decoders = [
+            stack.enter_context(
+                patch.object(
+                    module, "_parse_log_event_packet", wraps=_parse_log_event_packet
+                )
+            )
+            for name, module in tuple(sys.modules.items())
+            if name.partition(".")[0] == "yalexs_ble"
+            and hasattr(module, "_parse_log_event_packet")
+        ]
+        yield
+    assert decoders
+    assert not any(decoder.called for decoder in decoders)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backlog_remaining", "replies", "expected", "commands"),
+    [
+        pytest.param(
+            None,
+            [_count_reply(1), _RECORDS[0], _RECORDS[1], _GET_LOG_ERROR],
+            [
+                LogRead(_RECORDS[0], True, ExchangeTimes(1000.5, 1001.0)),
+                LogRead(_RECORDS[1], False, ExchangeTimes(1001.0, 1001.5)),
+                LogRead(_GET_LOG_ERROR, False, ExchangeTimes(1001.5, 1002.0)),
+            ],
+            [_COUNT_READ, *[_GET_LOG] * 3],
+            id="after a count read",
+        ),
+        pytest.param(
+            0,
+            [_RECORDS[0], _GET_LOG_ERROR],
+            [
+                LogRead(_RECORDS[0], False, ExchangeTimes(1000.0, 1000.5)),
+                LogRead(_GET_LOG_ERROR, False, ExchangeTimes(1000.5, 1001.0)),
+            ],
+            [_GET_LOG, _GET_LOG],
+            id="with no count read",
+        ),
+    ],
+)
+async def test_each_log_read_holds_the_reply_its_flag_and_its_get_log_times(
+    backlog_remaining: int | None,
+    replies: list[bytes],
+    expected: list[LogRead],
+    commands: list[tuple[int, int]],
+) -> None:
+    """Each reply reaches the reader unchanged, with its flag and its GetLog's times."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:c0", always_connected=False)
+    received: list[LogRead] = []
+    lock, written = _drain_on_a_real_session(push_lock, replies)
+    client = cast(MagicMock, lock.client)
+    answer = client.write_gatt_char.side_effect
+
+    with _patched_host_clock(1000.0) as host_clock:
+
+        async def answer_after_half_a_second(*args: Any) -> None:
+            host_clock[0] += 0.5
+            await answer(*args)
+
+        client.write_gatt_char.side_effect = answer_after_half_a_second
+        push_lock.register_log_record_callback(_keeper(received))
+        # The first registration arms a count read, so the start is set after it.
+        push_lock._activity_drain._backlog_remaining = backlog_remaining
+        await _drained(push_lock)
+
+    # The drain's commands take 0.5 s each, from 1000.0 on.
+    assert received == expected
+    assert _commands(written) == commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record",
+    [_log_record(0x15), _log_record(0x17), _log_record(0x81)],
+    ids=["0x15", "0x17", "0x81"],
+)
+async def test_a_reader_gets_a_record_above_0x13_as_sent(
+    record: bytes,
+) -> None:
+    """A reader gets a record above 0x13 as sent."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:cf", always_connected=False)
+    received: list[tuple[bytes, bool]] = []
+    _, written = _drain_on_a_real_session(
+        push_lock, [_count_reply(0), record, _GET_LOG_ERROR]
+    )
+
+    # A registration into an empty list on a connected lock drains at once.
+    push_lock.register_log_record_callback(_recorder(received))
+    await _drained(push_lock)
+
+    assert received == [(record, False), (_GET_LOG_ERROR, False)]
+    assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG]
 
 
 @pytest.mark.asyncio
@@ -4450,8 +4520,10 @@ async def test_the_get_log_error_ends_a_backlog_the_log_ran_out_before(
 async def test_every_callback_receives_every_reply_unchanged() -> None:
     """Every reply reaches every callback unchanged, whatever its type."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c2", always_connected=False)
-    first = _register_recorder(push_lock)
-    second = _register_recorder(push_lock)
+    first: list[LogRead] = []
+    second: list[LogRead] = []
+    push_lock.register_log_record_callback(_keeper(first))
+    push_lock.register_log_record_callback(_keeper(second))
     push_lock._activity_drain._backlog_remaining = 0
     replies = [
         _log_record(0x11),
@@ -4463,9 +4535,19 @@ async def test_every_callback_receives_every_reply_unchanged() -> None:
 
     await _update_and_drain(push_lock, lock)
 
-    assert first == [(reply, False) for reply in replies]
+    assert [(read.reply, read.backlog) for read in first] == [
+        (reply, False) for reply in replies
+    ]
     assert second == first
     assert _commands(written) == [_GET_LOG] * len(replies)
+
+
+def test_a_log_read_cannot_be_changed() -> None:
+    """Assigning to a field of a LogRead raises FrozenInstanceError."""
+    read = LogRead(_RECORDS[0], False, _LOG_TIMES)
+
+    with pytest.raises(FrozenInstanceError):
+        read.backlog = True  # type: ignore[misc]
 
 
 @pytest.mark.asyncio
@@ -4477,13 +4559,13 @@ async def test_the_next_get_log_waits_for_every_callback_in_registration_order()
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def slow(record: LogRecord, _backlog: bool) -> None:
-        calls.append(("slow", record.raw))
+    async def slow(read: LogRead) -> None:
+        calls.append(("slow", read.reply))
         started.set()
         await release.wait()
 
-    async def fast(record: LogRecord, _backlog: bool) -> None:
-        calls.append(("fast", record.raw))
+    async def fast(read: LogRead) -> None:
+        calls.append(("fast", read.reply))
 
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c3", always_connected=False)
     push_lock.register_log_record_callback(slow)
@@ -4589,7 +4671,7 @@ def _held_on_the_first_record(
     release = asyncio.Event()
     ended: list[str] = []
 
-    async def held(_record: LogRecord, _backlog: bool) -> None:
+    async def held(_read: LogRead) -> None:
         if started.is_set():
             return
         started.set()
@@ -4883,13 +4965,13 @@ async def test_the_removal_of_the_last_callback_sends_no_further_get_log(
     """No GetLog follows the last callback's removal; a replacement drains anew."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c4", always_connected=False)
     received: list[bytes] = []
-    replacement = AsyncMock()
+    replaced_received: list[tuple[bytes, bool]] = []
 
-    async def once(record: LogRecord, _backlog: bool) -> None:
-        received.append(record.raw)
+    async def once(read: LogRead) -> None:
+        received.append(read.reply)
         unregister()
         if replaced:
-            push_lock.register_log_record_callback(replacement)
+            push_lock.register_log_record_callback(_recorder(replaced_received))
 
     unregister = push_lock.register_log_record_callback(once)
     push_lock._activity_drain._backlog_remaining = 0
@@ -4901,9 +4983,7 @@ async def test_the_removal_of_the_last_callback_sends_no_further_get_log(
 
     assert received == [_RECORDS[0]]
     assert _commands(written) == commands
-    assert replacement.await_args_list == (
-        [call(parse_log_event_packet(_GET_LOG_ERROR), False)] if replaced else []
-    )
+    assert replaced_received == ([(_GET_LOG_ERROR, False)] if replaced else [])
 
 
 @pytest.mark.asyncio
@@ -4930,10 +5010,10 @@ async def test_a_removal_during_a_record_stops_that_callback_and_skips_no_other(
     second: list[tuple[bytes, bool]] = []
     unregisters: list[Callable[[], None]] = []
 
-    async def remove_one(record: LogRecord, _backlog: bool) -> None:
+    async def remove_one(read: LogRead) -> None:
         if not first:
             unregisters[removed]()
-        first.append(record.raw)
+        first.append(read.reply)
 
     unregisters.append(push_lock.register_log_record_callback(remove_one))
     unregisters.append(push_lock.register_log_record_callback(_recorder(second)))
@@ -4955,11 +5035,11 @@ async def test_a_backlog_armed_during_a_read_flags_its_record_and_drains_anew() 
     received: list[tuple[bytes, bool]] = []
     replies = iter([_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR])
 
-    async def get_log() -> bytes:
+    async def get_log() -> tuple[bytes, ExchangeTimes]:
         if record not in push_lock._activity_drain._callbacks:
             push_lock._activity_drain._callbacks.clear()
             push_lock.register_log_record_callback(record)
-        return next(replies)
+        return next(replies), _LOG_TIMES
 
     record = _recorder(received)
     mock_lock.get_log = AsyncMock(side_effect=get_log)
@@ -5163,8 +5243,8 @@ async def test_a_record_written_after_a_settled_lock_change_is_read_in_the_windo
         )
         delivered: list[float] = []
 
-        async def note_the_time(record: LogRecord, _backlog: bool) -> None:
-            if record.raw == _RECORDS[0]:
+        async def note_the_time(read: LogRead) -> None:
+            if read.reply == _RECORDS[0]:
                 delivered.append(clock[0] - changed)
 
         push_lock.register_log_record_callback(note_the_time)
@@ -5202,12 +5282,12 @@ async def test_the_get_log_sent_after_the_window_reads_a_record_written_in_it(
         # then takes the drain past the window's end at 2.0 s.
         answer = _log_on_a_clock(clock, [(changed + 1.9, _RECORDS[0])])
 
-        async def get_log() -> bytes:
-            reply: bytes = await answer()
+        async def get_log() -> tuple[bytes, ExchangeTimes]:
+            read: tuple[bytes, ExchangeTimes] = await answer()
             clock[0] += transit
-            return reply
+            return read
 
-        async def take_time(_record: LogRecord, _backlog: bool) -> None:
+        async def take_time(_read: LogRead) -> None:
             clock[0] += callback_time
 
         mock_lock.get_log = AsyncMock(side_effect=get_log)
@@ -5241,9 +5321,7 @@ async def test_a_settled_lock_change_during_a_drain_reads_on_for_its_window(
             clock, [(clock[0], reply) for reply in before]
         )
 
-        async def unlock_at_the_last_reply_before(
-            _record: LogRecord, _backlog: bool
-        ) -> None:
+        async def unlock_at_the_last_reply_before(_read: LogRead) -> None:
             if len(received) == len(before):
                 push_lock._update_any_state([LockStatus.UNLOCKED])
 
@@ -5337,32 +5415,6 @@ async def test_a_drain_with_no_backlog_armed_sends_get_log_first_and_no_count(
     assert _commands(written) == [_GET_LOG, _GET_LOG]
     assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
     assert not [r for r in caplog.records if r.levelno == logging.INFO]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "decoded"),
-    [("SL-103-EU", BatteryInfo), ("ASL-03", LogRecord)],
-    ids=["yale", "august"],
-)
-async def test_a_drain_decodes_each_record_in_the_lock_brands_numbering(
-    model: str, decoded: type[LogRecord]
-) -> None:
-    """Log type 0x15 is a BatteryInfo on a Yale lock and a plain record on an August."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:d0", always_connected=False)
-    received: list[LogRecord] = []
-
-    async def keep(record: LogRecord, _backlog: bool) -> None:
-        received.append(record)
-
-    push_lock.register_log_record_callback(keep)
-    _ready_to_drain(push_lock)
-    push_lock._lock_info = replace(TEST_LOCK_INFO, model=model)
-    mock_lock = _mock_link(push_lock, [_log_record(0x15), _GET_LOG_ERROR])
-
-    await _update_and_drain(push_lock, mock_lock)
-
-    assert type(received[0]) is decoded
 
 
 @pytest.mark.asyncio
@@ -5461,11 +5513,11 @@ async def test_a_caller_queued_behind_a_drain_read_runs_before_the_next_read(
     answer = asyncio.Event()
     replies = iter([_RECORDS[0], _GET_LOG_ERROR])
 
-    async def get_log() -> bytes:
+    async def get_log() -> tuple[bytes, ExchangeTimes]:
         order.append("get_log")
         in_flight.set()
         await answer.wait()
-        return next(replies)
+        return next(replies), _LOG_TIMES
 
     async def force_lock(**_kwargs: Any) -> None:
         order.append("lock")
@@ -5565,7 +5617,7 @@ async def test_the_callbacks_run_with_the_operation_lock_released() -> None:
     push_lock, mock_lock, _ = _activity_push_lock([_RECORDS[0], _GET_LOG_ERROR])
     held: list[bool] = []
 
-    async def check(_record: LogRecord, _backlog: bool) -> None:
+    async def check(_read: LogRead) -> None:
         held.append(push_lock._operation_lock.locked())
 
     push_lock.register_log_record_callback(check)
@@ -5583,8 +5635,8 @@ async def test_a_change_during_a_drain_starts_the_next_drain_after_it() -> None:
     staged = asyncio.Event()
     release = asyncio.Event()
 
-    async def change_state(record: LogRecord, _backlog: bool) -> None:
-        if record.raw == _RECORDS[0]:
+    async def change_state(read: LogRead) -> None:
+        if read.reply == _RECORDS[0]:
             push_lock._update_any_state([DoorStatus.OPENED])
             staged.set()
             await release.wait()
@@ -5678,8 +5730,8 @@ async def test_the_keep_alive_polls_while_a_callback_holds_the_drain() -> None:
     waiting = asyncio.Event()
     release = asyncio.Event()
 
-    async def hold(record: LogRecord, _backlog: bool) -> None:
-        if record.raw == _RECORDS[0]:
+    async def hold(read: LogRead) -> None:
+        if read.reply == _RECORDS[0]:
             # Owes the next drain, so a drain is due while this one waits.
             push_lock._update_any_state([DoorStatus.OPENED])
             waiting.set()
@@ -5716,9 +5768,9 @@ async def test_the_keep_alive_counts_from_the_last_read_of_a_drain() -> None:
         push_lock._reschedule_next_keep_alive()
         replies = iter([_RECORDS[0], _GET_LOG_ERROR])
 
-        async def get_log() -> bytes:
+        async def get_log() -> tuple[bytes, ExchangeTimes]:
             clock[0] += 10.0
-            return next(replies)
+            return next(replies), _LOG_TIMES
 
         mock_lock.get_log = AsyncMock(side_effect=get_log)
         await _drain_on_a_door_change(push_lock)
@@ -5791,8 +5843,8 @@ async def test_a_dropped_link_ends_the_drain_with_no_connection_and_no_failure_c
         for index, record in enumerate(_RECORDS[:dropped])
     ]
 
-    async def record_and_drop(record: LogRecord, backlog: bool) -> None:
-        received.append((record.raw, backlog))
+    async def record_and_drop(read: LogRead) -> None:
+        received.append((read.reply, read.backlog))
         if len(received) <= len(links):
             await drop(push_lock)
 
@@ -5803,7 +5855,9 @@ async def test_a_dropped_link_ends_the_drain_with_no_connection_and_no_failure_c
     for read in ("battery", "door_status", "lock_status", "auto_lock_status"):
         setattr(last, read, AsyncMock())
     last.unread_event_count = AsyncMock(return_value=2)
-    last.get_log = AsyncMock(side_effect=[*_RECORDS[dropped:], end, _RECORDS[0]])
+    last.get_log = AsyncMock(
+        side_effect=_timed([*_RECORDS[dropped:], end, _RECORDS[0]])
+    )
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"),
@@ -5974,7 +6028,7 @@ async def test_activity_cancel_during_drain_keeps_the_flag(
     push_lock, mock_lock, received = _activity_push_lock(drain)
     if stop:
 
-        async def stopping(_record: LogRecord, _backlog: bool) -> None:
+        async def stopping(_read: LogRead) -> None:
             push_lock._cancel()
             await asyncio.sleep(0)
 
@@ -6067,28 +6121,25 @@ async def test_a_failed_count_read_is_retried_by_the_next_drain() -> None:
         (
             [_RECORDS[0], _GET_LOG_ERROR],
             patch(
-                "yalexs_ble.activity_drain.parse_log_event_packet",
-                side_effect=AttributeError("bug"),
-            ),
-        ),
-        (
-            [_RECORDS[0], _GET_LOG_ERROR],
-            patch(
                 "yalexs_ble.activity_drain.activity_capture.log_record",
                 side_effect=AttributeError("bug"),
             ),
         ),
     ],
-    ids=["read", "decode", "capture"],
+    ids=["read", "capture"],
 )
 async def test_a_bug_in_the_drain_is_an_error_not_a_drain_failure(
     replies: list[Any],
     bug: AbstractContextManager[object],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bug in a read, the decode or the capture is an ERROR; the drain stays owed."""
+    """A bug in a read or the capture is an ERROR; the drain stays owed."""
     push_lock, mock_lock, received = _activity_push_lock(replies)
-    with bug, caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"):
+    with (
+        bug,
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"),
+        caplog.at_level(logging.DEBUG, logger=_CAPTURE_LOGGER),
+    ):
         await _update_and_drain(push_lock, mock_lock)
 
     assert [
@@ -6102,11 +6153,13 @@ async def test_a_bug_in_the_drain_is_an_error_not_a_drain_failure(
 
 
 _CAPTURE_LOGGER = "yalexs_ble.activity_capture"
-# Upper case, so the tests pin that log_record lower-cases the address.
+# Upper case, so the tests pin that logger_for lower-cases the address.
 _CAPTURE_ADDRESS = "AA:BB:CC:DD:EE:E0"
 # The capture logger of the lock at _CAPTURE_ADDRESS, written out so a test fails
-# if log_record names it differently.
+# if logger_for names it differently.
 _LOCK_CAPTURE_LOGGER = f"{_CAPTURE_LOGGER}.aabbccddeee0"
+# The capture logger of AA:BB:CC:DD:EE:E1, the address set_ble_device gives.
+_OTHER_CAPTURE_LOGGER = f"{_CAPTURE_LOGGER}.aabbccddeee1"
 
 
 @pytest.fixture
@@ -6155,7 +6208,7 @@ async def test_debug_for_the_capture_logger_prints_each_reply_before_its_callbac
     push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
     lines_at_callback: list[int] = []
 
-    async def count_lines(_record: LogRecord, _backlog: bool) -> None:
+    async def count_lines(_read: LogRead) -> None:
         lines_at_callback.append(len(_capture_records(caplog)))
 
     push_lock.register_log_record_callback(count_lines)
@@ -6262,24 +6315,91 @@ async def test_without_debug_for_the_capture_logger_no_line_and_no_decode_run(
     logger_levels: Callable[[str, int], None],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Without debug for the lock's logger, the capture prints and decodes nothing."""
+    """No debug for the lock's logger: the capture prints, decodes and reads nothing."""
     for name, level in levels.items():
         logger_levels(name, level)
     push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
     received = _register_recorder(push_lock)
     _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
 
-    # Patched in activity_capture only, because the drain decodes every reply for
-    # its readers.
-    with patch(
-        "yalexs_ble.activity_capture.parse_log_event_packet",
-        wraps=parse_log_event_packet,
-    ) as parse:
+    with (
+        _no_decoder_called(),
+        patch.object(
+            push_lock._activity_drain,
+            "_log_capture",
+            wraps=push_lock._activity_drain._log_capture,
+        ) as log_capture,
+    ):
         await _drain_on_a_door_change(push_lock)
 
     assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
     assert _capture_records(caplog) == []
-    parse.assert_not_called()
+    log_capture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_two_drains_on_a_lock_build_its_capture_logger_once() -> None:
+    """Each drain looks up the capture logger once, and the lock builds it once."""
+    activity_capture.logger_for.cache_clear()
+    push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
+    push_lock.register_log_record_callback(_recorder([]))
+    _, written = _drain_on_a_real_session(
+        push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR, _GET_LOG_ERROR]
+    )
+
+    with (
+        patch.object(
+            activity_capture._LOGGER,
+            "getChild",
+            wraps=activity_capture._LOGGER.getChild,
+        ) as get_child,
+        patch(
+            "yalexs_ble.activity_capture.logger_for",
+            wraps=activity_capture.logger_for,
+        ) as logger_for,
+    ):
+        await _drain_on_a_door_change(push_lock)
+        push_lock._update_any_state([DoorStatus.CLOSED])
+        await _drained(push_lock)
+
+    assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG, _GET_LOG]
+    assert logger_for.call_count == 2
+    get_child.assert_called_once_with("aabbccddeee0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_lock",
+    [
+        lambda: _named_push_lock(_CAPTURE_ADDRESS, always_connected=False),
+        lambda: PushLock(
+            local_name="M1F2E3D",
+            key="0800200c9a66",
+            key_index=1,
+            always_connected=False,
+        ),
+    ],
+    ids=["built with another address", "built from its local name alone"],
+)
+async def test_the_capture_logs_on_the_logger_of_the_address_set_ble_device_gives(
+    build_lock: Callable[[], PushLock],
+    logger_levels: Callable[[str, int], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The capture logs on the logger of the address set_ble_device gives the lock."""
+    push_lock = build_lock()
+    push_lock.set_ble_device(BLEDevice("AA:BB:CC:DD:EE:E1", "Test Lock", None))
+    logger_levels(_OTHER_CAPTURE_LOGGER, logging.DEBUG)
+    push_lock.register_log_record_callback(_recorder([]))
+    _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
+
+    await _drain_on_a_door_change(push_lock)
+
+    assert {r.name for r in _capture_records(caplog)} == {_OTHER_CAPTURE_LOGGER}
+    assert [line["raw"] for line in _record_lines(caplog)] == [
+        _RECORDS[0].hex(),
+        _GET_LOG_ERROR.hex(),
+    ]
 
 
 @pytest.mark.asyncio
@@ -6316,7 +6436,7 @@ async def test_a_level_raised_during_a_drain_prints_from_the_next_reply(
         push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR]
     )
 
-    async def raise_the_level(_record: LogRecord, _backlog: bool) -> None:
+    async def raise_the_level(_read: LogRead) -> None:
         logger_levels(_LOCK_CAPTURE_LOGGER, logging.DEBUG)
 
     push_lock.register_log_record_callback(raise_the_level)
@@ -7322,7 +7442,6 @@ def test_manual_intervention_statuses_is_public_and_complete() -> None:
         LockStatus.UNKNOWN_06,
         LockStatus.JAMMED,
     } == yalexs_ble.MANUAL_INTERVENTION_STATUSES
-    assert "MANUAL_INTERVENTION_STATUSES" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
@@ -13240,6 +13359,7 @@ async def test_supported_options_names_exactly_the_option_keys() -> None:
             "clock",
             "door_sense",
             "lease",
+            "log_records",
             "parameters",
             "secure_mode",
             "status",
@@ -13278,6 +13398,7 @@ async def test_an_option_key_that_advertises_calls_names_push_lock_calls(
 _STORED_KEYS = (
     "clock",
     "lease",
+    "log_records",
     "parameters",
     "secure_mode",
     "status",
@@ -13454,13 +13575,6 @@ async def test_configure_and_the_constructor_set_the_same_always_connected_field
     from_configure.configure({"always_connected": True})
 
     assert from_keyword._always_connected == from_configure._always_connected is True
-
-
-@pytest.mark.asyncio
-async def test_configure_report_is_reachable_from_the_package_root() -> None:
-    """ConfigureReport is exported from the package root."""
-    assert yalexs_ble.ConfigureReport is ConfigureReport
-    assert "ConfigureReport" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio

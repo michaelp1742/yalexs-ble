@@ -4,41 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import partial
 from typing import Self
 
 from .const import (
     GET_LOG_ERROR_DIRTY_BIT,
-    RESPONSE_FRAME_LEN,
     VALUE_TO_DOOR_STATUS,
     VALUE_TO_LOCK_STATUS,
-    AugustLockOperationSource,
-    AugustLogType,
-    Brand,
-    BulkOperationType,
-    Commands,
-    CredType,
     DoorStatus,
-    JamState,
     LockCred,
-    LockOperationCredType,
-    LockOperationStatus,
-    LockOperationType,
     LockStatus,
     LogType,
-    Magic,
-    MatterEventType,
-    MatterRegistrationStatus,
     OpCode,
-    OperatingMode,
-    OutOfScheduleType,
     TamperType,
 )
 from .util import _bytes_to_int
-
-# August's app emits no fabricIndex for a BulkOperation whose fabric byte
-# is 0xFF.
-_NO_FABRIC_INDEX = 0xFF
 
 
 def _u16(raw: bytes, offset: int) -> int:
@@ -68,11 +47,6 @@ class LogRecord:
     """One record of the activity log, and the value of a record with no decoder."""
 
     raw: bytes
-
-    @property
-    def log_type(self) -> int:
-        """The record type at byte 4."""
-        return self.raw[4]
 
     @classmethod
     def decode(cls, raw: bytes) -> Self:
@@ -183,7 +157,7 @@ class CodeDeleted(LogRecord):
 
 @dataclass(frozen=True)
 class _TimeStamp(LogRecord):
-    """The layout of the AllCodesDeleted and FactoryReset records."""
+    """The layout of the AllCodesDeleted record."""
 
     time_stamp: int
 
@@ -198,8 +172,15 @@ class AllCodesDeleted(_TimeStamp):
 
 
 @dataclass(frozen=True)
-class FactoryReset(_TimeStamp):
+class FactoryReset(LogRecord):
     """A FactoryReset record (log_type 0x09)."""
+
+    time_stamp: int
+    reset_source: int
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Self:
+        return cls(raw, time_stamp=_u32(raw, 5), reset_source=raw[9])
 
 
 @dataclass(frozen=True)
@@ -237,13 +218,14 @@ class CodeAddedv2(LogRecord):
     code: str
 
     @classmethod
-    def decode(cls, raw: bytes, code_format: str = "016X") -> Self:
-        """Build the record; Yale's app prints the code in hex, August's in decimal."""
+    def decode(cls, raw: bytes) -> Self:
+        """Build the record with the code in hex, then in decimal in parentheses."""
+        code = _bytes_to_int(raw[11:16])
         return cls(
             raw,
             time_stamp=_u32(raw, 5),
             slot=_u16(raw, 9),
-            code=format(_bytes_to_int(raw[11:16]), code_format),
+            code=f"{code:016X}({code})",
         )
 
 
@@ -291,18 +273,12 @@ class _Credential(LogRecord):
 
 @dataclass(frozen=True)
 class CredentialAdded(_Credential):
-    """A CredentialAdded record (log_type 0x0C).
-
-    August's app names it ExternalCredentialAdded.
-    """
+    """A CredentialAdded record (log_type 0x0C)."""
 
 
 @dataclass(frozen=True)
 class CredentialDeleted(_Credential):
-    """A CredentialDeleted record (log_type 0x0D).
-
-    August's app names it ExternalCredentialDeleted.
-    """
+    """A CredentialDeleted record (log_type 0x0D)."""
 
 
 @dataclass(frozen=True)
@@ -347,11 +323,25 @@ class BCMTest(LogRecord):
 
 
 @dataclass(frozen=True)
+class AccessoryEvent(LogRecord):
+    """An AccessoryEvent record (log_type 0x11)."""
+
+    time_stamp: int
+    accessory_event_type: int
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Self:
+        return cls(raw, time_stamp=_u32(raw, 5), accessory_event_type=raw[9])
+
+
+@dataclass(frozen=True)
 class HomekeyOperation(LogRecord):
     """A HomekeyOperation record (log_type 0x12)."""
 
     time_stamp: int
     current_lock_state: LockStatus
+    # The vendor's parser does not read this nibble.
+    door_lock_state_high_nibble: int
     battery_level_decivolt: int
     key_id: int
     error: int
@@ -362,6 +352,7 @@ class HomekeyOperation(LogRecord):
             raw,
             time_stamp=_u32(raw, 5),
             current_lock_state=_lock_state(raw[9] & 0x0F),
+            door_lock_state_high_nibble=raw[9] >> 4,
             battery_level_decivolt=raw[11],
             key_id=_u32(raw, 12),
             error=raw[10],
@@ -378,72 +369,6 @@ class DPSInfo(LogRecord):
     @classmethod
     def decode(cls, raw: bytes) -> Self:
         return cls(raw, time_stamp=_u32(raw, 5), battery_level_percent=raw[9])
-
-
-@dataclass(frozen=True)
-class BatteryInfo(LogRecord):
-    """A BatteryInfo record (log_type 0x15 in Yale's numbering)."""
-
-    time_stamp: int
-    battery_level_millivolt: int
-    temperature: int
-    state_of_charge: int
-    state_of_health: int
-    battery_index: int
-    error: int
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            battery_level_millivolt=_u16(raw, 9),
-            temperature=int.from_bytes(raw[11:12], "little", signed=True),
-            state_of_charge=raw[12],
-            state_of_health=raw[13],
-            battery_index=raw[14],
-            error=raw[15],
-        )
-
-
-@dataclass(frozen=True)
-class LocalEventNotification(LogRecord):
-    """A LocalEventNotification record (log_type 0x16 in Yale's numbering)."""
-
-    time_stamp: int
-    notification: int
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(raw, time_stamp=_u32(raw, 5), notification=raw[9])
-
-
-@dataclass(frozen=True)
-class _Message(LogRecord):
-    """The layout of the ProductMessage and MatterMessage records."""
-
-    time_stamp: int
-    msg_type: int
-    data: tuple[int, ...]
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            msg_type=_u16(raw, 9),
-            data=tuple(raw[11:16]),
-        )
-
-
-@dataclass(frozen=True)
-class ProductMessage(_Message):
-    """A ProductMessage record (log_type 0x17 in Yale's numbering)."""
-
-
-@dataclass(frozen=True)
-class MatterMessage(_Message):
-    """A MatterMessage record (log_type 0x18 in Yale's numbering)."""
 
 
 @dataclass(frozen=True)
@@ -513,191 +438,8 @@ class GetLogError(LogRecord):
         )
 
 
-@dataclass(frozen=True)
-class LockOperatingMode(LogRecord):
-    """A LockOperatingMode record (log_type 0x14 in August's numbering)."""
-
-    time_stamp: int
-    lock_op_mode: OperatingMode
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            lock_op_mode=OperatingMode(raw[9]),
-        )
-
-
-@dataclass(frozen=True)
-class LockDeadboltJam(LogRecord):
-    """A LockDeadboltJam record (log_type 0x16 in August's numbering)."""
-
-    time_stamp: int
-    battery_level: int
-    jam_state: JamState
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            battery_level=_u16(raw, 9),
-            jam_state=JamState(raw[11]),
-        )
-
-
-@dataclass(frozen=True)
-class InvalidCredentialEntry(LogRecord):
-    """An InvalidCredentialEntry record (log_type 0x17 in August's numbering)."""
-
-    time_stamp: int
-    cred_type: CredType
-    battery_level: int
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            cred_type=CredType(_u16(raw, 9)),
-            battery_level=_u16(raw, 11),
-        )
-
-
-@dataclass(frozen=True)
-class MatterEvent(LogRecord):
-    """A MatterEvent record (log_type 0x18 in August's numbering)."""
-
-    time_stamp: int
-    event_type: MatterEventType
-    fabric_index: int | None
-    fabric_vendor_id: int | None
-    # None unless event_type is REGISTRATION.
-    registration_status: MatterRegistrationStatus | None
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        event_type = raw[9]
-        has_fabric = event_type in (
-            MatterEventType.FABRIC_ADDED,
-            MatterEventType.FABRIC_REMOVED,
-        )
-        is_registration = event_type == MatterEventType.REGISTRATION
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            event_type=MatterEventType(event_type),
-            fabric_index=raw[10] if has_fabric else None,
-            fabric_vendor_id=_u16(raw, 11) if has_fabric else None,
-            registration_status=(
-                MatterRegistrationStatus(raw[10]) if is_registration else None
-            ),
-        )
-
-
-@dataclass(frozen=True)
-class LockOperationBlame(LogRecord):
-    """A LockOperationBlame record (log_type 0x19 in August's numbering)."""
-
-    time_stamp: int
-    op_type: LockOperationType
-    op_source: AugustLockOperationSource
-    op_lock_cred_types: LockOperationCredType | None
-    key_slot: int | None
-    node_id: int | None
-    user_slot: int | None
-    fabric_index: int | None
-    op_status: LockOperationStatus
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        op_source = AugustLockOperationSource(raw[10])
-        key_slot: int | None = None
-        node_id: int | None = None
-        user_slot: int | None = None
-        fabric_index: int | None = None
-        if op_source == AugustLockOperationSource.ZWAVE:
-            key_slot = _u16(raw, 12)
-            node_id = raw[14]
-        elif op_source != AugustLockOperationSource.MANUAL:
-            user_slot = _u16(raw, 12)
-            if op_source == AugustLockOperationSource.MATTER:
-                fabric_index = raw[14]
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            op_type=LockOperationType(raw[9]),
-            op_source=op_source,
-            # Bit 0 of byte 11 names no credential type.
-            op_lock_cred_types=LockOperationCredType(raw[11] & 0xFE) or None,
-            key_slot=key_slot,
-            node_id=node_id,
-            user_slot=user_slot,
-            fabric_index=fabric_index,
-            op_status=LockOperationStatus(raw[15]),
-        )
-
-
-@dataclass(frozen=True)
-class OutOfScheduleCredential(LogRecord):
-    """An OutOfScheduleCredential record (log_type 0x1D in August's numbering)."""
-
-    time_stamp: int
-    cred_type: CredType
-    battery_level: int
-    violation_type: OutOfScheduleType
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            cred_type=CredType(_u16(raw, 9)),
-            battery_level=_u16(raw, 11),
-            violation_type=OutOfScheduleType(raw[13]),
-        )
-
-
-@dataclass(frozen=True)
-class BulkOperation(LogRecord):
-    """A BulkOperation record (log_type 0x1E in August's numbering)."""
-
-    time_stamp: int
-    bulk_op_type: BulkOperationType
-    fabric_index: int | None
-    lock_cred_type: LockOperationCredType | None
-    number_of_removed_users: int | None
-
-    @classmethod
-    def decode(cls, raw: bytes) -> Self:
-        bulk_op_type = raw[9]
-        fabric_index: int | None = None
-        lock_cred_type: LockOperationCredType | None = None
-        number_of_removed_users: int | None = None
-        if bulk_op_type == BulkOperationType.USERS_CLEAR:
-            fabric_index = raw[10]
-            number_of_removed_users = _u16(raw, 11)
-        elif bulk_op_type == BulkOperationType.CREDS_CLEAR:
-            lock_cred_type = LockOperationCredType(raw[10])
-            fabric_index = raw[11]
-            number_of_removed_users = _u16(raw, 12)
-        if fabric_index == _NO_FABRIC_INDEX:
-            fabric_index = None
-        return cls(
-            raw,
-            time_stamp=_u32(raw, 5),
-            bulk_op_type=BulkOperationType(bulk_op_type),
-            fabric_index=fabric_index,
-            lock_cred_type=lock_cred_type,
-            number_of_removed_users=number_of_removed_users,
-        )
-
-
-RecordDecoder = Callable[[bytes], LogRecord]
-
-# The log_types both brands number and lay out alike.
-_COMMON_RECORDS: Mapping[int, RecordDecoder] = {
+# The log_types both brands' numberings share.
+_COMMON_RECORDS: Mapping[int, Callable[[bytes], LogRecord]] = {
     LogType.LOCK_OPERATION: LockOperation.decode,
     LogType.KEYPAD_OPEN: KeypadOpen.decode,
     LogType.KEYPAD_WRONG_CODE: KeypadWrongCode.decode,
@@ -715,6 +457,7 @@ _COMMON_RECORDS: Mapping[int, RecordDecoder] = {
     LogType.CREDENTIAL_OPERATION: CredentialOperation.decode,
     LogType.TAMPER: Tamper.decode,
     LogType.BCM_TEST: BCMTest.decode,
+    LogType.ACCESSORY_EVENT: AccessoryEvent.decode,
     LogType.HOMEKEY_OPERATION: HomekeyOperation.decode,
     LogType.DPS_INFO: DPSInfo.decode,
     LogType.DOOR_STATE_CHANGED: DoorStateChanged.decode,
@@ -722,49 +465,10 @@ _COMMON_RECORDS: Mapping[int, RecordDecoder] = {
     LogType.GET_LOG_ERROR: GetLogError.decode,
 }
 
-YALE_LOG_RECORDS: Mapping[int, RecordDecoder] = {
-    **_COMMON_RECORDS,
-    LogType.BATTERY_INFO: BatteryInfo.decode,
-    LogType.LOCAL_EVENT_NOTIFICATION: LocalEventNotification.decode,
-    LogType.PRODUCT_MESSAGE: ProductMessage.decode,
-    LogType.MATTER_MESSAGE: MatterMessage.decode,
-}
 
-AUGUST_LOG_RECORDS: Mapping[int, RecordDecoder] = {
-    **_COMMON_RECORDS,
-    AugustLogType.CODE_ADDED_V2: partial(CodeAddedv2.decode, code_format="d"),
-    AugustLogType.LOCK_OPERATING_MODE: LockOperatingMode.decode,
-    AugustLogType.LOCK_DEADBOLT_JAM: LockDeadboltJam.decode,
-    AugustLogType.INVALID_CREDENTIAL_ENTRY: InvalidCredentialEntry.decode,
-    AugustLogType.MATTER_EVENT: MatterEvent.decode,
-    AugustLogType.LOCK_OPERATION_BLAME: LockOperationBlame.decode,
-    AugustLogType.OUT_OF_SCHEDULE_CREDENTIAL: OutOfScheduleCredential.decode,
-    AugustLogType.BULK_OPERATION: BulkOperation.decode,
-}
-
-_LOG_RECORDS: Mapping[Brand, Mapping[int, RecordDecoder]] = {
-    Brand.YALE: YALE_LOG_RECORDS,
-    Brand.AUGUST: AUGUST_LOG_RECORDS,
-}
-
-
-def parse_log_event_packet(
-    response_packet: bytes | bytearray, brand: Brand = Brand.AUGUST
-) -> LogRecord:
+def _parse_log_event_packet(response_packet: bytes) -> LogRecord:
     """Decode a GetLog reply into its record, by the log_type at byte 4.
 
-    brand selects August's or Yale's numbering; most locks in the field are
-    August's. A log_type with no decoder in that numbering gives a plain LogRecord.
+    A log_type with no decoder gives a plain LogRecord.
     """
-    response_packet = bytes(response_packet)
-    if (
-        len(response_packet) != RESPONSE_FRAME_LEN
-        or response_packet[0] != Magic.RESPONSE
-        or response_packet[1] != Commands.GETLOG
-    ):
-        raise ValueError(
-            f"Not an activity log reply: {len(response_packet)} bytes "
-            f"starting {response_packet[:2].hex()}"
-        )
-    records = _LOG_RECORDS[brand]
-    return records.get(response_packet[4], LogRecord.decode)(response_packet)
+    return _COMMON_RECORDS.get(response_packet[4], LogRecord.decode)(response_packet)

@@ -59,6 +59,7 @@ from yalexs_ble.const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    LogRead,
     Magic,
     OpCode,
     OperationError,
@@ -85,6 +86,7 @@ from yalexs_ble.lock import (
     convert_voltage_to_percentage,
     response_matcher,
 )
+from yalexs_ble.push import ConfigureReport
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
@@ -1167,7 +1169,7 @@ async def test_a_get_log_is_not_answered_by_a_status_frame() -> None:
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
 
-    assert await lock.get_log() == DOOR_ACTIVITY_FRAME
+    assert (await lock.get_log())[0] == DOOR_ACTIVITY_FRAME
     assert emitted == [[LockStatus.UNLOCKED]]
 
 
@@ -1727,15 +1729,24 @@ def test_op_code_holds_the_vendor_table() -> None:
     }
     # A plain Enum, so DOOR_STATE_CHANGED (0) is truthy like every other member.
     assert all(OpCode)
-    assert "OpCode" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
-async def test_get_log_sends_getlog_and_returns_the_matched_reply() -> None:
-    """One GETLOG is sent and the reply its matcher takes is returned unchanged."""
-    lock, session = _keycode_lock([KEYPAD_LOCK_BUTTON])
-    assert await lock.get_log() is KEYPAD_LOCK_BUTTON
-    assert [command[0x01] for command in session.sent] == [Commands.GETLOG.value]
+@pytest.mark.usefixtures("host_clock")
+async def test_get_log_sends_getlog_and_returns_the_reply_with_its_exchange_times() -> (
+    None
+):
+    """One GETLOG is sent and its reply is returned with the times of the exchange."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, KEYPAD_LOCK_BUTTON)
+
+    assert await lock.get_log() == (
+        KEYPAD_LOCK_BUTTON,
+        ExchangeTimes(HOST_START, HOST_START),
+    )
+    assert [
+        write.args[1][0x01] for write in session.client.write_gatt_char.await_args_list
+    ] == [Commands.GETLOG.value]
 
 
 @pytest.mark.asyncio
@@ -2413,11 +2424,13 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
     ("name", "value"),
     [
         ("Commands", Commands),
+        ("ConfigureReport", ConfigureReport),
         ("ExchangeTimes", ExchangeTimes),
         ("LEASE_MAX_TIME", LEASE_MAX_TIME),
         ("LEASE_WATCHDOG", LEASE_WATCHDOG),
         ("LeaseEndedError", LeaseEndedError),
         ("LeasedLock", LeasedLock),
+        ("LogRead", LogRead),
         ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
@@ -2432,9 +2445,57 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
 def test_a_public_name_is_reachable_from_the_package_root(
     name: str, value: object
 ) -> None:
-    """The name is exported from the package root."""
+    """The name is reachable from the package root as the same object."""
     assert getattr(yalexs_ble, name) is value
-    assert name in yalexs_ble.__all__
+
+
+def test_the_package_exports_exactly_its_public_names() -> None:
+    """The names are listed here, so a name added or removed fails the test."""
+    expected = {
+        "GET_LOG_ERROR_DIRTY_BIT",
+        "LEASE_MAX_TIME",
+        "LEASE_WATCHDOG",
+        "LOG_TYPE_GET_LOG_ERROR",
+        "MANUAL_INTERVENTION_STATUSES",
+        "AuthError",
+        "Commands",
+        "ConfigureReport",
+        "ConnectionInfo",
+        "DisconnectedError",
+        "DoorStatus",
+        "ExchangeTimes",
+        "KeycodeError",
+        "LeaseEndedError",
+        "LeasedLock",
+        "Lock",
+        "LockInfo",
+        "LockState",
+        "LockStatus",
+        "LogRead",
+        "Magic",
+        "NotRunningError",
+        "OperationError",
+        "OperationFailedError",
+        "OperationIncompleteError",
+        "PushLock",
+        "ResponseError",
+        "ResultUnknownError",
+        "RtcWrite",
+        "StatusReply",
+        "StatusType",
+        "UnityParameterError",
+        "ValidatedLockConfig",
+        "YaleXSBLEDiscovery",
+        "YaleXSBLEError",
+        "close_stale_connections_by_address",
+        "local_name_is_unique",
+        "local_name_to_serial",
+        "response_matcher",
+        "serial_to_local_name",
+        "unique_id_from_device_adv",
+        "unique_id_from_local_name_address",
+    }
+    assert sorted(yalexs_ble.__all__) == sorted(expected)
 
 
 @pytest.mark.asyncio
