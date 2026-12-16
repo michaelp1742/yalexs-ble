@@ -101,6 +101,9 @@ from yalexs_ble.push import (
     _PENDING_TEARDOWNS,
     _SECUREMODE_OPERATION,
     _UNLOCK_OPERATION,
+    ACTIVITY_LOG_POLL_FAILURE_BACKOFF,
+    ACTIVITY_LOG_POLL_FAILURE_THRESHOLD,
+    ACTIVITY_LOG_POLL_INTERVAL,
     ADV_UPDATE_COALESCE_SECONDS,
     APPLE_MFR_ID,
     AUTH_FAILURE_TO_START_REAUTH,
@@ -13449,6 +13452,7 @@ async def test_supported_options_names_exactly_the_option_keys() -> None:
     """The names are listed here, so a key added or removed fails this test."""
     assert PushLock.supported_options() == frozenset(
         {
+            "activity_count",
             "always_connected",
             "battery_reporting",
             "clock",
@@ -15316,3 +15320,761 @@ async def test_combined_poll_backoff_survives_reconnect() -> None:
     mock_lock.lock_status.assert_awaited_once()
     mock_lock.lock_and_door_status.assert_not_awaited()
     assert push_lock._seen_this_session >= {LockStatus, DoorStatus, BatteryState}
+
+
+def test_a_four_argument_lock_state_has_no_unread_event_count() -> None:
+    """LockState's default count is None, since 0 means the log has no unread record."""
+    state = LockState(LockStatus.LOCKED, DoorStatus.CLOSED, None, None)
+
+    assert state.unread_event_count is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "count", "published"),
+    [
+        pytest.param(None, 0, [0], id="first"),
+        pytest.param(242, 243, [243], id="changed"),
+        pytest.param(242, 242, [], id="unchanged"),
+    ],
+)
+async def test_only_a_changed_unread_count_is_published(
+    before: int | None, count: int, published: list[int]
+) -> None:
+    """Only a count that differs from the published one reaches the callback."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:9d")
+    if before is not None:
+        push_lock._publish_unread_event_count(before)
+    assert push_lock.unread_event_count == before
+    counts: list[int | None] = []
+    push_lock.register_callback(
+        lambda state, info, conn: counts.append(state.unread_event_count)
+    )
+
+    push_lock._publish_unread_event_count(count)
+
+    assert counts == published
+    assert push_lock.unread_event_count == count
+
+
+def _count_poll_push_lock(
+    address: str,
+    *,
+    always_connected: bool = False,
+    first_cycle_complete: bool = True,
+    activity_count: bool | None = True,
+) -> PushLock:
+    """A running PushLock with activity_count set, by default past its first cycle."""
+    push_lock = _operational_push_lock(
+        address,
+        always_connected=always_connected,
+        options={"activity_count": activity_count},
+    )
+    if first_cycle_complete:
+        push_lock._first_running_cycle_complete = True
+    return push_lock
+
+
+def _count_poll_lock(push_lock: PushLock, *answers: Any) -> MagicMock:
+    """A mock Lock answering a cycle's status polls and, in turn, each count poll.
+
+    An exception in answers is raised; with no answers every poll returns 242.
+    """
+    mock_lock = _status_poll_lock(push_lock)
+    mock_lock.unread_event_count = (
+        AsyncMock(side_effect=list(answers)) if answers else AsyncMock(return_value=242)
+    )
+    mock_lock.disconnect = AsyncMock()
+    return mock_lock
+
+
+def _nothing_else_due(push_lock: PushLock) -> None:
+    """Mark lock, door and battery as current, so a cycle sends none of their polls."""
+    push_lock._update_any_state([LockStatus.LOCKED, DoorStatus.CLOSED])
+    _battery_current(push_lock)
+
+
+def _count_poll_lines(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    """The unread count poll's log lines at level."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == level and "Unread count request" in r.getMessage()
+    ]
+
+
+def _stand_down_line(reason: str, failures: int) -> str:
+    return (
+        f"Test Lock: Unread count request {reason}, {failures} in a row; not asking"
+        f" again for {ACTIVITY_LOG_POLL_FAILURE_BACKOFF} seconds"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", [False, None])
+async def test_the_count_poll_sends_nothing_unless_activity_count_is_true(
+    option: bool | None,
+) -> None:
+    """With activity_count False or None, no cycle sends an unread count request."""
+    push_lock = _count_poll_push_lock(
+        "aa:bb:cc:dd:ee:b1", activity_count=option, first_cycle_complete=False
+    )
+    mock_lock = _count_poll_lock(push_lock)
+
+    # The second cycle follows a completed running cycle, so it is one that may poll.
+    for _ in range(2):
+        await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_not_awaited()
+    assert push_lock.unread_event_count is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", [False, True], ids=["no-consumer", "consumer"])
+@pytest.mark.parametrize(
+    ("raw", "count"),
+    [
+        pytest.param(242, 242, id="242"),
+        pytest.param(0, 0, id="zero"),
+        pytest.param(0xFFFFFFFF, 0xFFFFFFFF, id="all-bits-set"),
+        pytest.param(0xDEADBEEF, 0xDEADBEEF, id="top-bit-set"),
+    ],
+)
+async def test_a_due_count_poll_sends_one_request_and_publishes_the_count_as_read(
+    raw: int, count: int, callback: bool
+) -> None:
+    """Any count is an answered poll, published as read, starting no drain."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b2")
+    lock, written = _drain_on_a_real_session(push_lock, [_count_reply(raw)])
+    if callback:
+        push_lock.register_log_record_callback(AsyncMock())
+    written.clear()
+    published: list[int | None] = []
+    push_lock.register_callback(
+        lambda state, info, conn: published.append(state.unread_event_count)
+    )
+
+    await push_lock._poll_activity_log_depth(lock)
+
+    assert [(command[0x01], command[0x04]) for command in written] == [
+        (Commands.GETSTATUS.value, StatusType.LOCK_EVENTS_UNREAD.value)
+    ]
+    assert published[-1] == count
+    assert push_lock.unread_event_count == count
+
+
+@pytest.mark.asyncio
+async def test_the_count_poll_waits_out_its_interval() -> None:
+    """A poll within ACTIVITY_LOG_POLL_INTERVAL of an answered one sends nothing."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b3")
+    mock_lock = _count_poll_lock(push_lock, 1, 2)
+
+    with _patched_clock() as clock:
+        await push_lock._poll_activity_log_depth(mock_lock)
+        assert push_lock.unread_event_count == 1
+        clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
+        await push_lock._poll_activity_log_depth(mock_lock)
+        assert mock_lock.unread_event_count.await_count == 1
+        clock[0] += 1
+        await push_lock._poll_activity_log_depth(mock_lock)
+
+    assert mock_lock.unread_event_count.await_count == 2
+    assert push_lock.unread_event_count == 2
+
+
+@pytest.mark.asyncio
+async def test_the_first_running_cycle_sends_no_count_poll_and_the_second_does() -> (
+    None
+):
+    """The cycle a first update waits on does not poll the count; the next one does."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b4", first_cycle_complete=False)
+    push_lock._lock_info = None
+    mock_lock = _count_poll_lock(push_lock)
+    mock_lock.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+
+    await _run_update(push_lock, mock_lock)
+    mock_lock.unread_event_count.assert_not_awaited()
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+    assert push_lock.unread_event_count == 242
+
+
+@pytest.mark.asyncio
+async def test_a_retried_first_cycle_still_sends_no_count_poll() -> None:
+    """The decorator retries the first cycle in place, and the retry is still first."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b5", first_cycle_complete=False)
+    push_lock._lock_info = None
+    mock_lock = _count_poll_lock(push_lock)
+    mock_lock.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+    answered = mock_lock.lock_status
+    attempts: list[int] = []
+
+    async def faults_once(*args: Any, **kwargs: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise DisconnectedError("Test Lock: disconnected")
+        return await answered(*args, **kwargs)
+
+    mock_lock.lock_status = AsyncMock(side_effect=faults_once)
+
+    await _run_update(push_lock, mock_lock)
+    assert len(attempts) == 2
+    mock_lock.unread_event_count.assert_not_awaited()
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_validate_before_start_polls_no_count_and_completes_no_cycle() -> None:
+    """A cycle validate() runs before start() leaves the first running cycle to come."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b6", first_cycle_complete=False)
+    push_lock._running = False
+    mock_lock = _count_poll_lock(push_lock)
+
+    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
+        await push_lock.validate()
+        mock_lock.unread_event_count.assert_not_awaited()
+        push_lock._running = True
+        await push_lock._update()
+        mock_lock.unread_event_count.assert_not_awaited()
+        await push_lock._update()
+
+    mock_lock.unread_event_count.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_watcher_sends_no_count_poll() -> None:
+    """The poll stops with the watcher, after a running cycle has completed."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b7", first_cycle_complete=False)
+    mock_lock = _count_poll_lock(push_lock)
+
+    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
+        await push_lock._update()
+        push_lock._running = False
+        await push_lock.validate()
+        mock_lock.unread_event_count.assert_not_awaited()
+        push_lock._running = True
+        await push_lock._update()
+
+    mock_lock.unread_event_count.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_count_poll_runs_after_the_status_poll() -> None:
+    """The status polls for the lock state go first, and the count poll follows."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b8", always_connected=True)
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock)
+
+    await _run_update(push_lock, mock_lock)
+
+    names = [call[0] for call in mock_lock.mock_calls if call[0]]
+    assert names.index("lock_status") < names.index("unread_event_count")
+
+
+@pytest.mark.asyncio
+async def test_three_timed_out_count_polls_stand_the_poll_down_for_a_day(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each timeout keeps the link; the third stands the poll down for the backoff."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b9")
+    mock_lock = _count_poll_lock(push_lock, *[TimeoutError()] * 4)
+    push_lock._client = mock_lock
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for _ in range(ACTIVITY_LOG_POLL_FAILURE_THRESHOLD):
+            stood_down_at = clock[0]
+            await _run_update(push_lock, mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+        # A full interval after the third timeout, the poll is still stood down.
+        await _run_update(push_lock, mock_lock)
+        assert (
+            mock_lock.unread_event_count.await_count
+            == ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
+        )
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
+        await _run_update(push_lock, mock_lock)
+
+    assert mock_lock.unread_event_count.await_count == 4
+    mock_lock.disconnect.assert_not_awaited()
+    assert "Disconnected due to" not in caplog.text
+    assert _count_poll_lines(caplog, logging.DEBUG) == [
+        "Test Lock: Unread count request timed out, 1 in a row",
+        "Test Lock: Unread count request timed out, 2 in a row",
+    ]
+    assert _count_poll_lines(caplog, logging.WARNING) == [
+        _stand_down_line("timed out", 3),
+        _stand_down_line("timed out", 4),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_returned_count_resets_the_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After a count, it takes three more failures in a row to stand the poll down."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:ba")
+    mock_lock = _count_poll_lock(
+        push_lock, TimeoutError(), TimeoutError(), 9, *[TimeoutError()] * 3
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for _ in range(6):
+            await push_lock._poll_activity_log_depth(mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+
+    assert mock_lock.unread_event_count.await_count == 6
+    assert push_lock.unread_event_count == 9
+    assert _count_poll_lines(caplog, logging.DEBUG) == [
+        "Test Lock: Unread count request timed out, 1 in a row",
+        "Test Lock: Unread count request timed out, 2 in a row",
+        "Test Lock: Unread count request timed out, 1 in a row",
+        "Test Lock: Unread count request timed out, 2 in a row",
+    ]
+    assert _count_poll_lines(caplog, logging.WARNING) == [
+        _stand_down_line("timed out", 3)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "write_failed", "cause"),
+    [
+        pytest.param(
+            TimeoutError(), True, "TimeoutError", id="timeout-after-a-failed-write"
+        ),
+        pytest.param(
+            DisconnectedError("Test Lock: disconnected"),
+            False,
+            "DisconnectedError: Test Lock: disconnected",
+            id="disconnected",
+        ),
+        pytest.param(BleakError("gone"), False, "BleakError: gone", id="bleak-error"),
+    ],
+)
+async def test_an_uncounted_count_poll_failure_moves_the_deadline_and_is_raised(
+    error: Exception,
+    write_failed: bool,
+    cause: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The failure is raised uncounted, and the next poll is an interval away."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:bb")
+    mock_lock = _count_poll_lock(
+        push_lock, TimeoutError(), TimeoutError(), error, TimeoutError()
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for _ in range(2):
+            await push_lock._poll_activity_log_depth(mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+        mock_lock._session_write_failed = write_failed
+        with pytest.raises(type(error)):
+            await push_lock._poll_activity_log_depth(mock_lock)
+        mock_lock._session_write_failed = False
+        clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
+        await push_lock._poll_activity_log_depth(mock_lock)
+        assert mock_lock.unread_event_count.await_count == 3
+        assert _count_poll_lines(caplog, logging.WARNING) == []
+        clock[0] += 1
+        await push_lock._poll_activity_log_depth(mock_lock)
+
+    assert mock_lock.unread_event_count.await_count == 4
+    assert f"Test Lock: Unread count request failed with {cause}" in _count_poll_lines(
+        caplog, logging.DEBUG
+    )
+    # Had the raised failure counted, the stand-down would have come one poll sooner.
+    assert _count_poll_lines(caplog, logging.WARNING) == [
+        _stand_down_line("timed out", 3)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "write_failed", "line"),
+    [
+        pytest.param(
+            ResponseError("bad frame"),
+            False,
+            "Test Lock: Unread count request had its reply frame rejected"
+            " (ResponseError), 1 in a row",
+            id="rejected-reply-frame",
+        ),
+        pytest.param(
+            TimeoutError(),
+            True,
+            "Test Lock: Unread count request failed with TimeoutError",
+            id="timeout-after-a-failed-write",
+        ),
+    ],
+)
+async def test_a_raised_count_poll_failure_ends_the_link_and_is_not_asked_again(
+    error: Exception,
+    write_failed: bool,
+    line: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The cycle has called back before the raise, and its retry calls back once."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:bc")
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock)
+    mock_lock._session_write_failed = write_failed
+    events: list[str] = []
+    push_lock.register_callback(lambda state, info, conn: events.append("callback"))
+
+    async def raise_error(*args: Any, **kwargs: Any) -> int:
+        events.append("count request")
+        raise error
+
+    async def disconnect(*args: Any, **kwargs: Any) -> None:
+        events.append("disconnect")
+
+    mock_lock.unread_event_count = AsyncMock(side_effect=raise_error)
+    mock_lock.disconnect = AsyncMock(side_effect=disconnect)
+    push_lock._client = mock_lock
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        await _run_update(push_lock, mock_lock)
+
+    assert events == ["callback", "count request", "disconnect", "callback"]
+    assert _count_poll_lines(caplog, logging.DEBUG) == [line]
+    assert push_lock.unread_event_count is None
+    assert push_lock.auth is None
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_count_reply_frame_is_in_no_count_poll_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A checksum error names its frame, which can hold a PIN; no count line has it."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:cd")
+    corrupt = bytearray(with_checksum("bb390000c800135790ffffffff0000000000"))
+    corrupt[-1] ^= 0x01
+    session = Session(
+        MagicMock(), push_lock.name, asyncio.Lock(), set(), set(), MagicMock()
+    )
+    with pytest.raises(ResponseError, match=corrupt.hex()) as raised:
+        session._validate_response(corrupt)
+    mock_lock = _count_poll_lock(
+        push_lock, *[raised.value] * ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for _ in range(ACTIVITY_LOG_POLL_FAILURE_THRESHOLD):
+            with pytest.raises(ResponseError):
+                await push_lock._poll_activity_log_depth(mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+
+    reason = "had its reply frame rejected (ResponseError)"
+    assert _count_poll_lines(caplog, logging.DEBUG) == [
+        f"Test Lock: Unread count request {reason}, 1 in a row",
+        f"Test Lock: Unread count request {reason}, 2 in a row",
+    ]
+    assert _count_poll_lines(caplog, logging.WARNING) == [_stand_down_line(reason, 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failures",
+    [
+        pytest.param(("rejected",) * 3, id="three-rejected-frames"),
+        pytest.param(("timeout", "rejected", "timeout"), id="ending-in-a-timeout"),
+        pytest.param(("timeout", "timeout", "rejected"), id="ending-in-a-rejection"),
+    ],
+)
+async def test_three_failed_count_polls_of_any_mix_stand_the_poll_down(
+    failures: tuple[str, ...], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A rejected frame counts as a timeout does, and is raised at the threshold too."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:be")
+    errors = {"rejected": ResponseError("bad frame"), "timeout": TimeoutError()}
+    mock_lock = _count_poll_lock(
+        push_lock, *(errors[failure] for failure in failures), 242
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for failure in failures:
+            stood_down_at = clock[0]
+            if failure == "rejected":
+                with pytest.raises(ResponseError):
+                    await push_lock._poll_activity_log_depth(mock_lock)
+            else:
+                await push_lock._poll_activity_log_depth(mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+        await push_lock._poll_activity_log_depth(mock_lock)
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
+        await push_lock._poll_activity_log_depth(mock_lock)
+
+    assert mock_lock.unread_event_count.await_count == 4
+    reason = {
+        "rejected": "had its reply frame rejected (ResponseError)",
+        "timeout": "timed out",
+    }[failures[-1]]
+    assert _count_poll_lines(caplog, logging.WARNING) == [_stand_down_line(reason, 3)]
+    assert push_lock.unread_event_count == 242
+
+
+@pytest.mark.asyncio
+async def test_the_count_poll_deadline_and_failures_survive_a_reconnect(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reconnect neither ends the stand-down nor restarts the count of failures."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:bf", always_connected=True)
+    mock_lock = _count_poll_lock(push_lock, *[TimeoutError()] * 4)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        _patched_clock() as clock,
+    ):
+        for _ in range(ACTIVITY_LOG_POLL_FAILURE_THRESHOLD):
+            stood_down_at = clock[0]
+            await push_lock._poll_activity_log_depth(mock_lock)
+            clock[0] += ACTIVITY_LOG_POLL_INTERVAL
+        with patch.object(push_lock, "_get_lock_instance", return_value=mock_lock):
+            await push_lock._ensure_connected()
+        mock_lock.connect.assert_awaited_once()
+        await push_lock._poll_activity_log_depth(mock_lock)
+        assert (
+            mock_lock.unread_event_count.await_count
+            == ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
+        )
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
+        await push_lock._poll_activity_log_depth(mock_lock)
+
+    assert _count_poll_lines(caplog, logging.WARNING) == [
+        _stand_down_line("timed out", 3),
+        _stand_down_line("timed out", 4),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_push_lock_sends_a_due_count_poll_in_its_first_cycle() -> (
+    None
+):
+    """start() after a stop keeps the deadline and the completed first running cycle."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:ce", first_cycle_complete=False)
+    push_lock._running = False
+    mock_lock = _count_poll_lock(push_lock, 1, 2)
+
+    with (
+        patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)),
+        _patched_clock() as clock,
+    ):
+        await push_lock.start()
+        for _ in range(2):
+            await _run_update(push_lock, mock_lock)
+        mock_lock.unread_event_count.assert_awaited_once()
+        push_lock._cancel()
+        cancel = await push_lock.start()
+        clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
+        await push_lock._poll_activity_log_depth(mock_lock)
+        mock_lock.unread_event_count.assert_awaited_once()
+        clock[0] += 1
+        await _run_update(push_lock, mock_lock)
+        cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+    assert mock_lock.unread_event_count.await_count == 2
+    assert push_lock.unread_event_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_count_only_cycle_records_the_round_trip_as_a_success() -> None:
+    """With nothing else due, the answered count poll records the auth success."""
+    address = "aa:bb:cc:dd:ee:c0"
+    push_lock = _count_poll_push_lock(address)
+    _nothing_else_due(push_lock)
+    for _ in range(AUTH_FAILURE_TO_START_REAUTH):
+        _AUTH_FAILURE_HISTORY.auth_failed(address)
+    assert _AUTH_FAILURE_HISTORY.should_raise(address) is True
+    mock_lock = _count_poll_lock(push_lock)
+
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+    mock_lock.lock_status.assert_not_awaited()
+    mock_lock.lock_and_door_status.assert_not_awaited()
+    mock_lock.battery.assert_not_awaited()
+    assert push_lock.auth == AuthState(successful=True)
+    assert _AUTH_FAILURE_HISTORY.should_raise(address) is False
+
+
+@pytest.mark.asyncio
+async def test_an_answered_count_only_cycle_stamps_the_answer() -> None:
+    """The count poll was the only request, so its answer sets the completion time."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:c1")
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock)
+    answered_at: list[float] = []
+
+    async def slow_answer(*args: Any, **kwargs: Any) -> int:
+        await asyncio.sleep(0.05)
+        answered_at.append(time.monotonic())
+        return 242
+
+    mock_lock.unread_event_count = AsyncMock(side_effect=slow_answer)
+
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+    mock_lock.lock_status.assert_not_awaited()
+    assert push_lock._last_operation_complete_time >= answered_at[0]
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_count_only_cycle_leaves_the_keep_alive_stamp_alone() -> None:
+    """The cycle's only request went unanswered, so no round trip completed."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:c2")
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock, TimeoutError())
+
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+    mock_lock.lock_status.assert_not_awaited()
+    assert push_lock._last_operation_complete_time == NEVER_TIME
+    assert push_lock.auth is None
+
+
+@pytest.mark.asyncio
+async def test_an_always_connected_cycle_stamps_before_an_unanswered_count_poll() -> (
+    None
+):
+    """The status poll answered, and the completion time precedes the silent wait."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:c3", always_connected=True)
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock)
+    wait_started: list[float] = []
+
+    async def silent_wait(*args: Any, **kwargs: Any) -> None:
+        wait_started.append(time.monotonic())
+        await asyncio.sleep(0.05)
+        raise TimeoutError
+
+    mock_lock.unread_event_count = AsyncMock(side_effect=silent_wait)
+
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.lock_status.assert_awaited_once()
+    mock_lock.unread_event_count.assert_awaited_once()
+    assert NEVER_TIME < push_lock._last_operation_complete_time <= wait_started[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["option-off", "inside-the-interval", "first-running-cycle"]
+)
+async def test_a_cycle_that_does_not_poll_the_count_stamps_as_before(case: str) -> None:
+    """The completion time follows the callback and the slow connection parameters."""
+    push_lock = _count_poll_push_lock(
+        "aa:bb:cc:dd:ee:c7",
+        always_connected=True,
+        first_cycle_complete=case != "first-running-cycle",
+        activity_count=None if case == "option-off" else True,
+    )
+    if case == "inside-the-interval":
+        push_lock._next_activity_log_poll_time = (
+            time.monotonic() + ACTIVITY_LOG_POLL_INTERVAL
+        )
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock)
+    published: list[float] = []
+    push_lock.register_callback(
+        lambda state, info, conn: published.append(time.monotonic())
+    )
+    params_set: list[float] = []
+
+    async def slow_params(*args: Any) -> None:
+        await asyncio.sleep(0.02)
+        params_set.append(time.monotonic())
+
+    mock_lock.client.set_connection_params = AsyncMock(side_effect=slow_params)
+
+    await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_not_awaited()
+    mock_lock.client.set_connection_params.assert_awaited_once()
+    stamp = push_lock._last_operation_complete_time
+    assert stamp >= published[-1]
+    assert stamp >= params_set[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "schedules"),
+    [
+        pytest.param(242, 2, id="answered"),
+        pytest.param(TimeoutError(), 1, id="unanswered"),
+    ],
+)
+async def test_only_an_answered_count_poll_schedules_the_keep_alive_again(
+    answer: Any, schedules: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The cycle schedules the keep-alive, and an answered count schedules it again."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:c8", always_connected=True)
+    _nothing_else_due(push_lock)
+    mock_lock = _count_poll_lock(push_lock, answer)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        await _run_update(push_lock, mock_lock)
+
+    mock_lock.unread_event_count.assert_awaited_once()
+    assert caplog.text.count("Test Lock: Scheduling next keep alive in") == schedules
+
+
+def _unread_counts(published: list[LockState]) -> list[int]:
+    """Each unread count the callback received, once per change."""
+    counts: list[int] = []
+    for state in published:
+        count = state.unread_event_count
+        if count is not None and (not counts or counts[-1] != count):
+            counts.append(count)
+    return counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", [True, False, None])
+async def test_the_drain_publishes_no_count(option: bool | None) -> None:
+    """The backlog drain reads and delivers the records and does not publish the unread
+    count, whatever activity_count is."""
+    push_lock = _operational_push_lock(
+        "aa:bb:cc:dd:ee:c6", options={"activity_count": option}
+    )
+    lock, written = _drain_on_a_real_session(
+        push_lock, [_count_reply(2), *_RECORDS[:2], _GET_LOG_ERROR]
+    )
+    published: list[LockState] = []
+    push_lock.register_callback(lambda state, info, conn: published.append(state))
+    received: list[tuple[bytes, bool]] = []
+    push_lock.register_log_record_callback(_recorder(received))
+
+    await _update_and_drain(push_lock, lock)
+
+    assert [(command[0x01], command[0x04]) for command in written] == [
+        (Commands.GETSTATUS.value, StatusType.LOCK_EVENTS_UNREAD.value),
+        *[(Commands.GETLOG.value, 0x00)] * 3,
+    ]
+    assert received == [
+        (_RECORDS[0], True),
+        (_RECORDS[1], True),
+        (_GET_LOG_ERROR, False),
+    ]
+    assert _unread_counts(published) == []
+    assert push_lock.unread_event_count is None
