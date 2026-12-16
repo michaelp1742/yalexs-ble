@@ -185,8 +185,19 @@ AUTH_FAILURE_TO_START_REAUTH = 5
 # How long to wait before retrying battery after a timeout (5 minutes)
 BATTERY_TIMEOUT_COOLDOWN = 300
 
+# How long to wait before requesting door status again after a timeout (5 minutes).
+DOOR_STATUS_TIMEOUT_COOLDOWN = 300
+
 # How often to re-poll battery state in always_connected mode (10 minutes)
 BATTERY_REFRESH_INTERVAL = 600
+
+# How long the status poll asks for the lock status alone once the combined
+# poll stands down (24 hours).
+COMBINED_STATUS_POLL_FAILURE_BACKOFF = 86400
+
+# Unanswered combined polls in a row that stand the combined poll down; more
+# than one, so that one lost notification does not.
+COMBINED_STATUS_POLL_FAILURE_THRESHOLD = 3
 
 
 def _select_yale_payload(
@@ -448,6 +459,36 @@ def _securing_display(state: LockState) -> _Display:
     return _Display(LockStatus.LOCKING, LockStatus.LOCKING)
 
 
+class _RequestHold:
+    """The end time before which a request is not sent again."""
+
+    def __init__(self, cooldown: float) -> None:
+        self._cooldown = cooldown
+        self.until = NEVER_TIME
+
+    def skips(self, now: float, name: str, what: str) -> bool:
+        """Return True while the hold runs, logging the skip at debug."""
+        if now >= self.until:
+            return False
+        _LOGGER.debug(
+            "%s: Skipping %s request; not asking again for %d seconds",
+            name,
+            what,
+            self.until - now,
+        )
+        return True
+
+    def hold(self, now: float, name: str, what: str) -> None:
+        """Hold the request off for the cooldown from now, logged at info."""
+        _LOGGER.info(
+            "%s: %s request timed out; not asking again for %d seconds",
+            name,
+            what.capitalize(),
+            self._cooldown,
+        )
+        self.until = now + self._cooldown
+
+
 @dataclass(frozen=True)
 class _LockOperation:
     """A mechanical command with its transitional display and settled status."""
@@ -486,7 +527,7 @@ class PushLock:
     _operation_outcome: LockStatus | None
     _operation_failure: Exception | None
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         local_name: str | None = None,
         address: str | None = None,
@@ -564,10 +605,15 @@ class PushLock:
         self._init_options(always_connected)
         self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
-        # Earliest next battery poll attempt (cooldown)
-        self._earliest_battery_attempt_time = NEVER_TIME
+        self._battery_hold = _RequestHold(BATTERY_TIMEOUT_COOLDOWN)
+        self._door_status_hold = _RequestHold(DOOR_STATUS_TIMEOUT_COOLDOWN)
         # Scheduled battery refresh time (in always_connected mode)
         self._next_battery_refresh_time = NEVER_TIME
+        # Earliest next combined lock and door status poll.
+        self._earliest_combined_status_poll_time = NEVER_TIME
+        # Unanswered combined polls in a row (see
+        # COMBINED_STATUS_POLL_FAILURE_THRESHOLD).
+        self._unanswered_combined_status_polls = 0
 
     @property
     def local_name(self) -> str | None:
@@ -869,18 +915,17 @@ class PushLock:
             if self._lock_info is None:
                 return
             try:
-                asked = await self._poll_battery(lock, force=True)
-                if not asked and self._door_sense_resolved():
-                    await lock.door_status()
-                    asked = True
+                answered = await self._poll_battery(lock, force=True)
+                if not answered:
+                    answered = await self._poll_door_status(lock, force=True)
             except (TimeoutError, *RETRYABLE_EXCEPTIONS) as ex:
                 # The cycle at the floor's end retries and reports the link.
                 _LOGGER.debug(
                     "%s: Keep-alive status poll failed: %s", self.name, _exc_cause(ex)
                 )
                 return
-            if asked:
-                # A request, so the floor check and the keep-alive count from it.
+            if answered:
+                # Only an answer is known to have restarted the lock's idle window.
                 self._last_operation_complete_time = time.monotonic()
                 self._reschedule_next_keep_alive()
 
@@ -1148,6 +1193,9 @@ class PushLock:
                 self._connect_task = None
             self._next_disconnect_delay = self._idle_disconnect_delay
             self._reset_disconnect_timer()
+            # The request cooldowns and the combined poll's stand-down survive
+            # the reconnect, so a lock that does not answer is not asked again on
+            # each new connection.
             self._seen_this_session.clear()
             self._slow_params_set = False
             self._activity_drain.owe()
@@ -1729,9 +1777,7 @@ class PushLock:
                 # A refused reading must not suppress the next battery poll,
                 # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
-                self._earliest_battery_attempt_time = (
-                    time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
-                )
+                self._battery_hold.until = time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 _LOGGER.warning(
                     "%s: Battery voltage is impossible: %s",
                     self.name,
@@ -1808,7 +1854,7 @@ class PushLock:
         BatteryState is evicted to force a re-poll -- but only after the cooldown gate.
         force asks even when the reading is current.
 
-        Returns True if the lock was asked, whether or not it answered.
+        Returns True only when the lock answered.
         """
         assert self._lock_info is not None  # nosec
         if not self.battery_reporting:
@@ -1823,12 +1869,7 @@ class PushLock:
         now = time.monotonic()
         # Skip while in cooldown, after a read the lock did not answer or a
         # reading that was thrown away.
-        if now < self._earliest_battery_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping battery request; not asking again for %d seconds",
-                self.name,
-                self._earliest_battery_attempt_time - now,
-            )
+        if self._battery_hold.skips(now, self.name, "battery"):
             return False
 
         # Periodic refresh: evict BatteryState once its deadline has passed.
@@ -1845,22 +1886,20 @@ class PushLock:
             await lock.battery()
             self._record_auth_success()
             self._next_battery_refresh_time = now + BATTERY_REFRESH_INTERVAL
-        except TimeoutError as err:
-            _LOGGER.info(
-                "%s: Battery request timed out (%s), will retry in %d "
-                "seconds. Continuing with other updates.",
-                self.name,
-                _exc_cause(err),
-                BATTERY_TIMEOUT_COOLDOWN,
-            )
-            # Set cooldown to prevent repeated timeouts.
-            self._earliest_battery_attempt_time = now + BATTERY_TIMEOUT_COOLDOWN
+        except TimeoutError:
+            # The hold is for a request the lock received and did not answer, and a
+            # write that did not return ends the link, so its timeout is raised.
+            if lock._session_write_failed:
+                raise
+            self._battery_hold.hold(now, self.name, "battery")
+            return False
         except BleakError as err:
             _LOGGER.debug(
-                "%s: Battery request failed (%s), continuing with other updates.",
+                "%s: Battery request failed (%s)",
                 self.name,
                 _exc_cause(err),
             )
+            return False
 
         return True
 
@@ -1899,6 +1938,106 @@ class PushLock:
             return self._door_sense_override
         return bool(info and info.door_sense)
 
+    async def _poll_door_status(self, lock: Lock, *, force: bool = False) -> bool:
+        """Request the door status if needed; return True only if the lock answered.
+
+        force asks even when the reading is current or the combined poll is in use.
+        """
+        if not self._door_sense_resolved():
+            return False
+        if not force and (
+            DoorStatus in self._seen_this_session or self._combined_status_poll_in_use()
+        ):
+            return False
+        now = time.monotonic()
+        if self._door_status_hold.skips(now, self.name, "door status"):
+            return False
+        try:
+            await lock.door_status()
+        except TimeoutError:
+            # The hold is for a request the lock received and did not answer, and a
+            # write that did not return ends the link, so its timeout is raised.
+            if lock._session_write_failed:
+                raise
+            self._door_status_hold.hold(now, self.name, "door status")
+            return False
+        self._record_auth_success()
+        return True
+
+    def _combined_status_poll_in_use(self) -> bool:
+        """Return whether the status poll asks for the door status as well."""
+        return (
+            self._running
+            and self._door_sense_override is True
+            and self._door_sense_resolved()
+            and time.monotonic() >= self._earliest_combined_status_poll_time
+        )
+
+    def _count_unanswered_combined_status_poll(self) -> None:
+        """Count an unanswered combined poll; at the threshold, stand it down."""
+        self._unanswered_combined_status_polls += 1
+        _LOGGER.debug(
+            "%s: Combined status poll unanswered, %d in a row",
+            self.name,
+            self._unanswered_combined_status_polls,
+        )
+        if (
+            self._unanswered_combined_status_polls
+            < COMBINED_STATUS_POLL_FAILURE_THRESHOLD
+        ):
+            return
+        # A door reading from before the stand-down must not hold the
+        # standalone door request off for the rest of the connection.
+        self._seen_this_session.discard(DoorStatus)
+        self._earliest_combined_status_poll_time = (
+            time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
+        )
+        _LOGGER.warning(
+            "%s: The lock has not answered the combined lock and door status "
+            "poll %d times; polling the lock status alone for %d seconds and "
+            "the door status on its own request",
+            self.name,
+            self._unanswered_combined_status_polls,
+            COMBINED_STATUS_POLL_FAILURE_BACKOFF,
+        )
+
+    async def _poll_status(self, lock: Lock) -> None:
+        """Poll the lock status, and the door too while the combined poll is in use."""
+        if not self._combined_status_poll_in_use():
+            await lock.lock_status()
+            self._record_auth_success()
+            return
+        link_was_up = lock.is_connected and not lock._session_write_failed
+        try:
+            await lock.lock_and_door_status()
+        except TimeoutError:
+            if lock._session_write_failed:
+                # A write that does not return ends the link, so the poll counts as
+                # a drop, with no lock-only poll.
+                self._count_unanswered_combined_status_poll()
+                raise
+            # A lock that answers neither poll has shown nothing about the subtype,
+            # so this combined poll is counted only after the lock-only poll answers.
+            await lock.lock_status()
+            self._record_auth_success()
+            self._count_unanswered_combined_status_poll()
+        except RETRYABLE_EXCEPTIONS as err:
+            # TimeoutError is a member of RETRYABLE_EXCEPTIONS, so its clause
+            # stays above this one or the fallback above is never reached.
+            _LOGGER.debug(
+                "%s: Combined status poll failed with %s",
+                self.name,
+                _exc_type_and_cause(err),
+            )
+            # A poll on a link already down, or one the session refuses after a
+            # failed write, says nothing about the combined subtype.
+            if link_was_up and isinstance(err, DisconnectedError):
+                self._count_unanswered_combined_status_poll()
+            raise
+        else:
+            self._unanswered_combined_status_polls = 0
+            self._record_auth_success()
+
     @operation_lock
     async def _update(self) -> None:
         """Run one update cycle under the operation lock."""
@@ -1930,10 +2069,8 @@ class PushLock:
         # getting into a bad state.
         made_request = await self._poll_battery(lock)
 
-        if DoorStatus not in self._seen_this_session and self._door_sense_resolved():
+        if await self._poll_door_status(lock):
             made_request = True
-            await lock.door_status()
-            self._record_auth_success()
 
         # Only ask for the lock status if we haven't seen
         # it this session since notify callbacks will happen
@@ -1944,16 +2081,23 @@ class PushLock:
         # state to keep the connection alive if we are always connected.
         #
         # A post-operation poll asks regardless; the seen reading may be stale.
+        #
+        # While the combined subtype is in use the poll fetches the door status
+        # as well, so a door status not seen this session is a reason to send it
+        # too (see _poll_status).
         if (
             self._force_lock_status_poll
             or LockStatus not in self._seen_this_session
+            or (
+                DoorStatus not in self._seen_this_session
+                and self._combined_status_poll_in_use()
+            )
             or (not made_request and self._always_connected)
         ):
             made_request = True
-            await lock.lock_status()
+            await self._poll_status(lock)
             # Cleared only once a poll answered, so a failed poll retries.
             self._force_lock_status_poll = False
-            self._record_auth_success()
 
         _LOGGER.debug("%s: Finished update", self.name)
 

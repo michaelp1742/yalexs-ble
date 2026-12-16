@@ -864,6 +864,10 @@ LOCK_EVENTS_FRAME = bytes.fromhex("bb02000108000000efbeadde000000000200")
 # state change.
 ACTIVITY_FRAME = with_checksum("bb2d00008000000000000000000000000000")
 DOOR_ACTIVITY_FRAME = with_checksum("bb2d00002000000000010000000000000000")
+# Built to the DOOR_AND_LOCK answer layout: subtype at byte[4], lock status
+# at byte[8], door status at byte[9].
+LOCK_AND_DOOR_FRAME = with_checksum("bb0200002f00000005030000000000000000")
+LOCK_AND_DOOR_INIT_FRAME = with_checksum("bb0200002f00000005000000000000000000")
 
 
 # The host clock reads HOST_START at the start of a test on host_clock, and the
@@ -1032,6 +1036,13 @@ def test_poll_response_matcher_without_a_subtype_ignores_byte_four() -> None:
             LockStatus.UNLOCKED,
             DEPTH_FRAME,
             242,
+        ),
+        (
+            "lock_and_door_status",
+            LOCK_FRAME,
+            LockStatus.UNLOCKED,
+            LOCK_AND_DOOR_FRAME,
+            (LockStatus.LOCKED, DoorStatus.OPENED),
         ),
     ],
 )
@@ -3867,3 +3878,37 @@ async def test_a_raising_request_on_a_proxy_client_gets_no_further_call() -> Non
     await _link_goes_down(lock, client)
 
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("frame", "emitted", "logged"),
+    [
+        pytest.param(
+            LOCK_AND_DOOR_INIT_FRAME,
+            [LockStatus.LOCKED, DoorStatus.UNKNOWN],
+            [],
+            id="init-on-door-and-lock",
+        ),
+        pytest.param(
+            with_checksum("bb0200122e0000007f000000000000000000"),
+            [DoorStatus.UNKNOWN],
+            ["mylock: Unrecognized door_status_str code: 0x7f"],
+            id="outside-the-enum-on-door-only",
+        ),
+    ],
+)
+def test_only_a_door_byte_outside_the_enum_is_logged(
+    caplog: pytest.LogCaptureFixture,
+    frame: bytes,
+    emitted: list[LockStateValue],
+    logged: list[str],
+) -> None:
+    """A 0x00 Init door byte and a byte outside the enum both decode to UNKNOWN."""
+    states: list[list[LockStateValue]] = []
+    lock = _make_lock(lambda received: states.append(list(received)))
+
+    with caplog.at_level(logging.INFO, logger="yalexs_ble.lock"):
+        lock._internal_state_callback(frame)
+
+    assert states == [emitted]
+    assert [line for line in caplog.messages if "Unrecognized" in line] == logged
