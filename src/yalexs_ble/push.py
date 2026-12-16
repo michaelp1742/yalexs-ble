@@ -11,9 +11,8 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 from bleak.backends.scanner import AdvertisementData
-from bleak.exc import BleakDBusError, BleakError
+from bleak.exc import BleakError
 from bleak_retry_connector import (
-    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakNotFoundError,
     BLEDevice,
@@ -21,13 +20,13 @@ from bleak_retry_connector import (
 )
 from lru import LRU  # pylint: disable=no-name-in-module
 
-from .activity_log import LogRecord, parse_log_event_packet
+from .activity_drain import ActivityDrain, LogRecordCallback
 from .const import (
     APPLE_MFR_ID,
     HAP_ENCRYPTED_FIRST_BYTE,
     HAP_FIRST_BYTE,
-    LOG_TYPE_GET_LOG_ERROR,
     MANUAL_INTERVENTION_STATUSES,
+    NEVER_TIME,
     SETUP_CONDITION_STATUSES,
     YALE_MFR_IDS,
     AuthState,
@@ -46,7 +45,6 @@ from .lock import (
     KEYCODE_ACCESS_ALWAYS,
     KEYCODE_CREDENTIAL_ALL,
     KEYCODE_CREDENTIAL_PIN,
-    ActivityLogOverrunError,
     Lock,
     validate_credential_type,
     validate_keycode_access,
@@ -60,6 +58,8 @@ from .lock import (
     validate_unity_parameter_value,
 )
 from .session import (
+    RETRY_BACKOFF_EXCEPTIONS,
+    RETRYABLE_EXCEPTIONS,
     AuthError,
     BluetoothError,
     DisconnectedError,
@@ -67,7 +67,6 @@ from .session import (
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
-    ResponseError,
     ResultUnknownError,
     YaleXSBLEError,
 )
@@ -88,10 +87,6 @@ _ADV_LOGGER = logging.getLogger("yalexs_ble_adv")
 
 WrapFuncType = TypeVar("WrapFuncType", bound=Callable[..., Any])
 _T = TypeVar("_T")
-
-# A monotonic timestamp ~one day in the past, used as a "never happened /
-# no deadline" sentinel. Makes no assumption about the clock's epoch.
-NEVER_TIME = time.monotonic() - 86400.0
 
 DEFAULT_ATTEMPTS = 4
 
@@ -181,12 +176,6 @@ TRANSITIONAL_READINGS = frozenset(
     {LockStatus.LOCKING, LockStatus.UNLOCKING, LockStatus.UNLATCHING}
 )
 
-RETRY_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
-
-RETRY_EXCEPTIONS = (ResponseError, *BLEAK_RETRY_EXCEPTIONS)
-
-RETRYABLE_EXCEPTIONS = (*RETRY_BACKOFF_EXCEPTIONS, *RETRY_EXCEPTIONS)
-
 # 255 seems to be broadcast randomly when
 # there is no update from the lock.
 VALID_ADV_VALUES = {0, 1}
@@ -198,20 +187,6 @@ BATTERY_TIMEOUT_COOLDOWN = 300
 
 # How often to re-poll battery state in always_connected mode (10 minutes)
 BATTERY_REFRESH_INTERVAL = 600
-
-# Consecutive failed activity drains before the drain is left alone for a
-# while; a lock whose log never ends would otherwise cost 32 reads per update.
-ACTIVITY_DRAIN_FAILURE_THRESHOLD = 3
-ACTIVITY_DRAIN_FAILURE_BACKOFF = 3600
-# Delay before the first drain, so the first update is not held up by the
-# backlog and has freed the adapter slot before the lock is asked again.
-ACTIVITY_PRIME_DELAY = 10.0
-# Consecutive drains that read records but never reach the end marker before
-# the log counts as one that never ends rather than a deep backlog.
-ACTIVITY_DRAIN_MAX_OVERRUNS = 8
-
-# Receives each decoded activity log record and its backlog flag.
-LogRecordCallback = Callable[[LogRecord, bool], Awaitable[None]]
 
 
 def _select_yale_payload(
@@ -230,6 +205,33 @@ def _select_yale_payload(
     # The scanner merges manufacturer data per company ID, so the payload under
     # one ID may be a cached frame while the current value arrives under the other.
     return min(present, key=lambda item: (len(item[1]) != 1, not item[1]))
+
+
+# Option name to the attribute configure() sets and the type its value has
+# besides None, which restores the attribute's default.
+_OPTIONS: dict[str, tuple[str, type]] = {
+    "always_connected": ("_always_connected", bool),
+    "battery_reporting": ("_battery_reporting", bool),
+    "clock": ("_clock", bool),
+    "door_sense": ("_door_sense_override", bool),
+    "parameters": ("_parameters", bool),
+    "secure_mode": ("_secure_mode", bool),
+    "status": ("_status", bool),
+    "unity_parameters": ("_unity_parameters", bool),
+    "unlatch": ("_unlatch", bool),
+}
+
+
+@dataclass(frozen=True)
+class ConfigureReport:
+    """The result of configure().
+
+    accepted holds the names passed that this version knows, ignored the names
+    passed that it does not.
+    """
+
+    accepted: frozenset[str]
+    ignored: frozenset[str]
 
 
 def operation_lock(func: WrapFuncType) -> WrapFuncType:
@@ -484,7 +486,7 @@ class PushLock:
     _operation_outcome: LockStatus | None
     _operation_failure: Exception | None
 
-    def __init__(  # noqa: PLR0915
+    def __init__(
         self,
         local_name: str | None = None,
         address: str | None = None,
@@ -522,13 +524,16 @@ class PushLock:
         self._callbacks: list[
             Callable[[LockState, LockInfo, ConnectionInfo], None]
         ] = []
-        self._activity_callbacks: list[LogRecordCallback] = []
-        # Records still to be flagged backlog; None until the next drain reads
-        # the unread count.
-        self._backlog_remaining: int | None = None
-        self._activity_drain_pending = False
-        self._activity_drain_failures = self._activity_overruns = 0
-        self._earliest_activity_drain_time = NEVER_TIME
+        self._activity_drain = ActivityDrain(
+            lock_name=lambda: self.name,
+            address=lambda: self.address,
+            brand=lambda: self.brand,
+            status=lambda: (self.lock_status, self.door_status),
+            may_start=lambda: self._running and self.is_connected,
+            hold_for_read=self._hold_for_drain_read,
+            start_task=self._logged_task,
+        )
+        self._activity_drain_read_holds_lock = False
         self._update_task: asyncio.Task[None] | None = None
         self.loop = asyncio.get_running_loop()
         self._cancel_deferred_update: asyncio.TimerHandle | None = None
@@ -556,7 +561,8 @@ class PushLock:
         self._earliest_update_time = NEVER_TIME
         self._last_operation_complete_time = NEVER_TIME
         self._reconnect_backoff = 0.0
-        self._always_connected = always_connected
+        self._init_options(always_connected)
+        self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
         # Earliest next battery poll attempt (cooldown)
         self._earliest_battery_attempt_time = NEVER_TIME
@@ -589,6 +595,29 @@ class PushLock:
     def door_status(self) -> DoorStatus:
         """Return the current door status."""
         return self._lock_state.door if self._lock_state else DoorStatus.UNKNOWN
+
+    @property
+    def door_sense(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
+
+        The library sends a door request only when this is True, and a door
+        status the lock pushes is applied either way. The answer can change
+        once the lock info is read; _door_sense_resolved() holds the rule.
+        """
+        return self._door_sense_resolved()
+
+    @property
+    def battery_reporting(self) -> bool:
+        """Return whether the library polls the lock's battery.
+
+        The battery_reporting option decides when set. With it unset,
+        LockInfo.battery_reporting decides, so the answer is False until the
+        lock info is read and can change then. A battery value the lock pushes
+        is applied either way.
+        """
+        if self._battery_reporting is not None:
+            return self._battery_reporting
+        return bool(self._lock_info and self._lock_info.battery_reporting)
 
     @property
     def lock_status(self) -> LockStatus:
@@ -626,6 +655,18 @@ class PushLock:
         if self._lock_info is not None and (known := self._lock_info.brand) is not None:
             return known
         return self._brand or Brand.AUGUST
+
+    @property
+    def configure_report(self) -> ConfigureReport | None:
+        """Return the report of the last configure() call that returned, or None."""
+        return self._configure_report
+
+    @property
+    def options(self) -> dict[str, Any]:
+        """Return a new dict of each option name and the value it holds now."""
+        return {
+            name: getattr(self, field) for name, (field, _) in _OPTIONS.items()
+        } | self._unknown_options
 
     @property
     def connection_info(self) -> ConnectionInfo | None:
@@ -669,26 +710,89 @@ class PushLock:
     ) -> Callable[[], None]:
         """Register an async callback for every log record and its backlog flag.
 
-        Returns the remover. Callbacks run under the operation lock, so one must
-        not await a command of this PushLock.
+        Returns the remover.
         """
-        if not self._activity_callbacks:
-            self._backlog_remaining = None
-            self._activity_drain_pending = True
-            if self._running and self._lock_info is not None:
-                # Past the first update, so nothing else would drain soon.
-                self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-        self._activity_callbacks.append(callback)
-
-        def unregister_log_record_callback() -> None:
-            self._activity_callbacks.remove(callback)
-
-        return unregister_log_record_callback
+        return self._activity_drain.register(callback)
 
     def set_lock_key(self, key: str, slot: int) -> None:
         """Set the lock key."""
         self._lock_key = key
         self._lock_key_index = slot
+
+    def _init_options(self, always_connected: bool) -> None:
+        """Set each option's field to its default and record the defaults."""
+        self._always_connected = always_connected
+        self._battery_reporting: bool | None = None
+        self._door_sense_override: bool | None = None
+        # No library code acts on these: an accepted name tells a consumer that
+        # this version has the calls the name stands for.
+        self._clock: bool | None = None
+        self._parameters: bool | None = None
+        self._secure_mode: bool | None = None
+        self._status: bool | None = None
+        self._unity_parameters: bool | None = None
+        self._unlatch: bool | None = None
+        # The values configure() restores for an option given as None.
+        self._option_defaults: dict[str, bool | None] = {
+            field: getattr(self, field) for field, _ in _OPTIONS.values()
+        }
+        self._unknown_options: dict[str, Any] = {}
+
+    @classmethod
+    def supported_options(cls) -> frozenset[str]:
+        """Return the option names this version of configure() accepts."""
+        return frozenset(_OPTIONS)
+
+    def configure(self, options: Mapping[str, Any]) -> ConfigureReport:
+        """Set per-lock options before start() and return a ConfigureReport.
+
+        None restores a known option's value from before the first call. Raises
+        RuntimeError while the PushLock is running; validate() runs its cycle
+        without starting the PushLock. An accepted name is one this version
+        knows, not one whose value took effect. The options property returns the
+        value each option holds, and the door_sense and battery_reporting
+        properties return the answers the library acts on.
+        """
+        if self._running:
+            raise RuntimeError(f"{self.name}: configure() must run before start()")
+        accepted: dict[str, Any] = {}
+        ignored: dict[str, Any] = {}
+        for key, value in options.items():
+            if not isinstance(key, str):
+                # Checked before any write: the log line's join would raise
+                # later, after the writes, with a message that names no option.
+                raise TypeError(
+                    f"{self.name}: option name must be str, got {type(key).__name__}"
+                )
+            if (option := _OPTIONS.get(key)) is None:
+                # Unknown names are reported rather than refused, so a consumer
+                # written for another version of the library still runs.
+                ignored[key] = value
+                continue
+            if value is not None and not isinstance(value, option[1]):
+                raise TypeError(
+                    f"{self.name}: option {key!r} must be "
+                    f"{option[1].__name__} or None, got {type(value).__name__}"
+                )
+            accepted[key] = value
+        # Applied only after every value has passed, so a TypeError changes nothing.
+        for key, value in accepted.items():
+            field = _OPTIONS[key][0]
+            setattr(
+                self, field, self._option_defaults[field] if value is None else value
+            )
+        self._unknown_options.update(ignored)
+        _LOGGER.info(
+            "%s: Configured options: %s; ignored %s",
+            self.name,
+            ", ".join(f"{name}={value}" for name, value in sorted(accepted.items()))
+            or "none",
+            ", ".join(sorted(ignored)) or "none",
+        )
+        self._configure_report = ConfigureReport(
+            frozenset(accepted), frozenset(ignored)
+        )
+        return self._configure_report
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         """Set the ble device."""
@@ -762,12 +866,11 @@ class PushLock:
                 return
             # Connected, so this hands back the link without a connect.
             lock = await self._ensure_connected()
-            info = self._lock_info
-            if info is None:
+            if self._lock_info is None:
                 return
             try:
                 asked = await self._poll_battery(lock, force=True)
-                if not asked and info.door_sense:
+                if not asked and self._door_sense_resolved():
                     await lock.door_status()
                     asked = True
             except (TimeoutError, *RETRYABLE_EXCEPTIONS) as ex:
@@ -1047,6 +1150,7 @@ class PushLock:
             self._reset_disconnect_timer()
             self._seen_this_session.clear()
             self._slow_params_set = False
+            self._activity_drain.owe()
             return self._client
 
     async def securemode(self) -> None:
@@ -1237,11 +1341,20 @@ class PushLock:
         self._jammed_hold_deadline = NEVER_TIME
         self._cancel_jam_hold_timer()
 
+    def _a_command_holds_the_lock(self) -> bool:
+        """True while a holder other than a drain read has the operation lock.
+
+        A lock operation's exit clears a cycle armed now, so the cycle retries;
+        a drain read hands the lock back, so the cycle queues behind it.
+        """
+        return (
+            self._operation_lock.locked() and not self._activity_drain_read_holds_lock
+        )
+
     def _jam_hold_ended(self) -> None:
         """Poll the lock now that the display hold has ended."""
         self._jam_hold_timer = None
-        if self._operation_lock.locked():
-            # The operation's exit would clear a cycle armed now, so retry.
+        if self._a_command_holds_the_lock():
             self._schedule_jam_hold_timer(OPERATION_IN_PROGRESS_DEFER_SECONDS)
             return
         # Forced: the held status already counts as this session's reading.
@@ -1480,6 +1593,10 @@ class PushLock:
             "set_timezone_info", lambda lock: lock.set_timezone_info(payload)
         )
 
+    async def clear_log(self) -> None:
+        """Discard every unread record in the lock's activity log."""
+        await self._run_on_lock("clear_log", lambda lock: lock.clear_log())
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
@@ -1560,10 +1677,6 @@ class PushLock:
         """Mark an operation as complete and reset timers."""
         self._last_operation_complete_time = now
         self._clear_reconnect_backoff()
-        if self._activity_callbacks and self._backlog_remaining is None:
-            # A lock operation cancelled any pending update, the one that reads
-            # the unread count included.
-            self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
         self._reset_disconnect_timer()
         self._reschedule_next_keep_alive()
 
@@ -1593,7 +1706,8 @@ class PushLock:
             self._seen_this_session.discard(LockStatus)
         if lock_state.lock != display.lock:
             changes["lock"] = display.lock
-            self._activity_drain_pending = True
+            if display.settled:
+                self._activity_drain.lock_change_settled()
         if lock_state.secure != display.secure:
             changes["secure"] = display.secure
 
@@ -1612,18 +1726,16 @@ class PushLock:
         changes: dict[str, Any] = {}
         for state in states:
             if isinstance(state, BatteryState) and state.voltage <= 3.0:
-                # A refused reading must not stand as seen, so _poll_battery
-                # can ask again; the cooldown paces that next ask.
+                # A refused reading must not suppress the next battery poll,
+                # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
                 self._earliest_battery_attempt_time = (
                     time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 )
                 _LOGGER.warning(
-                    "%s: Battery voltage is impossible: %s; "
-                    "not asking again for %d seconds",
+                    "%s: Battery voltage is impossible: %s",
                     self.name,
                     state.voltage,
-                    BATTERY_TIMEOUT_COOLDOWN,
                 )
                 continue
             self._seen_this_session.add(type(state))
@@ -1650,7 +1762,7 @@ class PushLock:
             elif isinstance(state, DoorStatus):
                 if lock_state.door != state:
                     changes["door"] = state
-                    self._activity_drain_pending = True
+                    self._activity_drain.owe()
             elif isinstance(state, BatteryState):
                 if lock_state.battery != state:
                     changes["battery"] = state
@@ -1699,12 +1811,13 @@ class PushLock:
         Returns True if the lock was asked, whether or not it answered.
         """
         assert self._lock_info is not None  # nosec
-        if not self._lock_info.battery_reporting:
-            _LOGGER.debug(
-                "%s: Needs battery workaround model %s",
-                self.name,
-                self._lock_info.model,
-            )
+        if not self.battery_reporting:
+            if self._battery_reporting is None:
+                _LOGGER.debug(
+                    "%s: Needs battery workaround model %s",
+                    self.name,
+                    self._lock_info.model,
+                )
             return False
 
         now = time.monotonic()
@@ -1770,6 +1883,22 @@ class PushLock:
         _LOGGER.debug("Obtained lock info: %s", lock_info)
         return lock_info
 
+    def _door_sense_resolved(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
+
+        False for a model in NO_DOOR_SENSE_MODELS whatever the option says;
+        otherwise the door_sense option when set, else LockInfo.door_sense, or
+        False before the lock info is read.
+        """
+        info = self._lock_info
+        # LockInfo.door_sense is False for a listed model and for an empty model
+        # string; only a listed model wins over the option.
+        if info is not None and info.model and not info.door_sense:
+            return False
+        if self._door_sense_override is not None:
+            return self._door_sense_override
+        return bool(info and info.door_sense)
+
     @operation_lock
     async def _update(self) -> None:
         """Run one update cycle under the operation lock."""
@@ -1790,6 +1919,8 @@ class PushLock:
             "%s: Starting update (has_lock_info: %s)", self.name, has_lock_info
         )
         lock = await self._ensure_connected()
+        # A drain that failed while the link stayed up is still owed; this is its retry.
+        self._activity_drain.start()
         if not self._lock_info:
             self._lock_info = await self._probe_lock_info(lock)
 
@@ -1799,11 +1930,7 @@ class PushLock:
         # getting into a bad state.
         made_request = await self._poll_battery(lock)
 
-        if (
-            DoorStatus not in self._seen_this_session
-            and self._lock_info
-            and self._lock_info.door_sense
-        ):
+        if DoorStatus not in self._seen_this_session and self._door_sense_resolved():
             made_request = True
             await lock.door_status()
             self._record_auth_success()
@@ -1820,11 +1947,7 @@ class PushLock:
         if (
             self._force_lock_status_poll
             or LockStatus not in self._seen_this_session
-            or (
-                not made_request
-                and self._always_connected
-                and not self._activity_drain_due()
-            )
+            or (not made_request and self._always_connected)
         ):
             made_request = True
             await lock.lock_status()
@@ -1838,11 +1961,8 @@ class PushLock:
         # Notify consumers that the update is complete, even if nothing changed.
         self._callback_state(current)
 
-        if await self._poll_activity(lock, first_update=not has_lock_info):
-            made_request = True
-
         if not has_lock_info:
-            # On first update free up the connection
+            # On first update free up the connection once it is idle
             # so we can bring other locks online if
             # the bluetooth adapter is out of connections
             # slots. We reset the timer to a low number
@@ -1858,111 +1978,26 @@ class PushLock:
             self._last_operation_complete_time = time.monotonic()
             self._reschedule_next_keep_alive()
 
-    def _activity_drain_due(self) -> bool:
-        """True when a registered consumer is owed a drain and no backoff holds it."""
-        return bool(
-            self._activity_callbacks
-            and self._activity_drain_pending
-            and time.monotonic() >= self._earliest_activity_drain_time
-        )
-
-    async def _poll_activity(self, lock: Lock, *, first_update: bool) -> bool:
-        """Drain the activity log if one is due; True if the lock was asked."""
-        if not self._activity_drain_due():
-            return False
-        if first_update:
-            self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-            return False
-        await self._drain_activity(lock)
-        return True
-
-    async def _drain_activity(self, lock: Lock) -> None:
-        """Read the lock's activity log and deliver every record to every callback.
-
-        A drain with no count reads the unread count first. A failed drain
-        stays pending; a cancellation during delivery loses that record for the
-        callbacks not yet run.
-        """
-        # Consumed before the await so a change during the drain is kept.
-        self._activity_drain_pending = False
-        records = 0
-        try:
-            if self._backlog_remaining is None:
-                self._backlog_remaining = await lock.unread_event_count()
-            async with contextlib.aclosing(lock.drain_lock_activity()) as replies:
-                # Stop when no callback is left or a new backlog was armed.
-                while self._activity_callbacks and self._backlog_remaining is not None:
-                    if (reply := await anext(replies, None)) is None:
-                        break
-                    records += 1
-                    if reply[0x04] == LOG_TYPE_GET_LOG_ERROR:
-                        # The log is empty, so no later record is backlog.
-                        backlog = False
-                        self._backlog_remaining = 0
-                    else:
-                        # None: a backlog armed during this read.
-                        backlog = self._backlog_remaining != 0
-                        if self._backlog_remaining:
-                            self._backlog_remaining -= 1
-                    record = parse_log_event_packet(reply, self.brand)
-                    for callback in tuple(self._activity_callbacks):
-                        if callback not in self._activity_callbacks:
-                            continue
-                        try:
-                            await callback(record, backlog)
-                        except Exception:  # pylint: disable=broad-except
-                            _LOGGER.warning(
-                                "%s: Unexpected error in a log record callback"
-                                " (log_type 0x%02X)",
-                                self.name,
-                                record.log_type,
-                                exc_info=True,
-                            )
-        except BaseException as err:
-            self._activity_drain_pending = True
-            if not isinstance(err, (BleakError, TimeoutError, ResponseError)):
-                raise
-            self._note_activity_drain_failure(err, records)
-            return
-        self._activity_drain_failures = 0
-        self._activity_overruns = 0
-
-    def _note_activity_drain_failure(self, err: Exception, records: int) -> None:
-        """Count a failed drain; after enough in a row, leave the log alone a while."""
-        if isinstance(err, ActivityLogOverrunError):
-            self._activity_overruns += 1
-            if records and self._activity_overruns < ACTIVITY_DRAIN_MAX_OVERRUNS:
-                # A deep backlog, not a failure: carry on shortly.
-                _LOGGER.debug(
-                    "%s: Activity log is deeper than one drain, continuing shortly",
-                    self.name,
-                )
-                self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-                return
-            # Nothing read, or no end after many chunks: a log that never ends.
-            self._activity_overruns = 0
-            strikes = ACTIVITY_DRAIN_FAILURE_THRESHOLD
-        else:
-            strikes = 1
-        self._activity_drain_failures += strikes
-        if self._activity_drain_failures < ACTIVITY_DRAIN_FAILURE_THRESHOLD:
-            _LOGGER.debug(
-                "%s: Reading lock activity failed (%s), will retry on next update.",
-                self.name,
-                _exc_cause(err),
-            )
-            return
-        self._activity_drain_failures = 0
-        self._earliest_activity_drain_time = (
-            time.monotonic() + ACTIVITY_DRAIN_FAILURE_BACKOFF
-        )
-        _LOGGER.warning(
-            "%s: Reading lock activity keeps failing (%s); "
-            "not trying again for %d seconds",
-            self.name,
-            _exc_cause(err),
-            ACTIVITY_DRAIN_FAILURE_BACKOFF,
-        )
+    async def _hold_for_drain_read(
+        self, read: Callable[[Lock], Awaitable[_T]]
+    ) -> tuple[_T, float] | None:
+        """Run read on the link under the operation lock, never connecting."""
+        # This yield lets a task created in the loop turn in which the last reply
+        # arrived ask for the operation lock before the drain does.
+        await asyncio.sleep(0)
+        async with self._operation_lock:
+            if not self._activity_drain.has_readers:
+                return None
+            if (lock := self._client) is None:
+                raise DisconnectedError("Lock is not connected")
+            started = time.monotonic()
+            self._activity_drain_read_holds_lock = True
+            try:
+                result = await read(lock)
+            finally:
+                self._activity_drain_read_holds_lock = False
+            self._complete_operation(time.monotonic())
+        return result, started
 
     async def _set_slow_connection_params(self, lock: Lock) -> None:
         """Set slow BLE connection parameters to conserve battery."""
@@ -2170,6 +2205,7 @@ class PushLock:
         if self._update_task is not None:
             self._update_task.cancel()
         self._cancel_keepalive_timer()
+        self._activity_drain.cancel()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.
@@ -2181,8 +2217,13 @@ class PushLock:
 
     def background_task(self, fut: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         """Run fut as a logged background task and return the task."""
-        task: asyncio.Task[Any] = asyncio.create_task(fut)
+        task = self._logged_task(fut)
         self._background_tasks.add(task)
+        return task
+
+    def _logged_task(self, coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+        """Run coro as a task whose unexpected exception is logged."""
+        task = asyncio.create_task(coro)
         task.add_done_callback(self._on_background_task_done)
         return task
 
@@ -2287,9 +2328,7 @@ class PushLock:
             return
         if self._wait_for_the_floor(now):
             return
-        if self._operation_lock.locked():
-            # The cycle is re-armed rather than created, so no task sits on the
-            # operation lock waiting for the motor to stop.
+        if self._a_command_holds_the_lock():
             _LOGGER.debug(
                 "%s: Rescheduling update until the operation lock is released",
                 self.name,

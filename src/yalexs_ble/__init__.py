@@ -38,6 +38,7 @@ from .activity_log import (
     parse_log_event_packet,
 )
 from .const import (
+    GET_LOG_ERROR_DIRTY_BIT,
     LOG_TYPE_GET_LOG_ERROR,
     MANUAL_INTERVENTION_STATUSES,
     AugustLockOperationSource,
@@ -71,7 +72,7 @@ from .const import (
     YaleXSBLEDiscovery,
 )
 from .lock import Lock
-from .push import PushLock
+from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
     DisconnectedError,
@@ -95,6 +96,7 @@ from .util import (
 __version__ = "10.0.0"
 
 __all__ = [
+    "GET_LOG_ERROR_DIRTY_BIT",
     "LOG_TYPE_GET_LOG_ERROR",
     "MANUAL_INTERVENTION_STATUSES",
     "AllCodesDeleted",
@@ -112,6 +114,7 @@ __all__ = [
     "CodeDeletedv2",
     "CodeOperation",
     "Commands",
+    "ConfigureReport",
     "ConnectionInfo",
     "CredType",
     "CredentialAdded",
