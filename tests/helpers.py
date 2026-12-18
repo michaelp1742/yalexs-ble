@@ -14,15 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from bleak.backends.scanner import AdvertisementData
 
-from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     RESPONSE_FRAME_LEN,
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockState,
     LockStatus,
+    LogRead,
     StatusType,
 )
 from yalexs_ble.lock import Lock
@@ -569,11 +570,21 @@ def _mocked_lock_push_lock() -> tuple[PushLock, MagicMock]:
 _GET_LOG_ERROR = bytes.fromhex("bb2d00de800200009aa176a3a8a176a30200")
 
 
-def _recorder(received: list[tuple[bytes, bool]]) -> LogRecordCallback:
-    """A log record callback that keeps each record with its backlog flag."""
+_LOG_TIMES = ExchangeTimes(1000.0, 1000.5)
 
-    async def keep(record: LogRecord, backlog: bool) -> None:
-        received.append((record.raw, backlog))
+
+def _timed(replies: list[Any]) -> list[Any]:
+    """Pair each bytes item of replies with _LOG_TIMES, as Lock.get_log returns it."""
+    return [
+        (reply, _LOG_TIMES) if isinstance(reply, bytes) else reply for reply in replies
+    ]
+
+
+def _recorder(received: list[tuple[bytes, bool]]) -> LogRecordCallback:
+    """A log record callback that keeps each reply with its backlog flag."""
+
+    async def keep(read: LogRead) -> None:
+        received.append((read.reply, read.backlog))
 
     return keep
 
@@ -599,7 +610,7 @@ def _mock_link(
 ) -> MagicMock:
     """Connect push_lock to a mock Lock whose GetLog answers replies; return it."""
     mock_lock = MagicMock(is_connected=True)
-    mock_lock.get_log = AsyncMock(side_effect=replies)
+    mock_lock.get_log = AsyncMock(side_effect=_timed(replies))
     mock_lock.unread_event_count = AsyncMock(return_value=count or 0)
     mock_lock.disconnect = AsyncMock()
     if count is None:

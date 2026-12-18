@@ -1,4 +1,4 @@
-"""Log each GetLog reply a drain reads, with its decodes.
+"""Log each GetLog reply a drain reads, with its decode.
 
 Each lock's lines are debug lines on the child logger of this module's logger
 named for the lock's Bluetooth address, in lower case without colons, for example
@@ -9,53 +9,51 @@ that logger turns the lines on, as for any logger.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import time
 from datetime import UTC, datetime
 from enum import Enum
-from urllib.parse import quote
 
-from .activity_log import LogRecord, parse_log_event_packet
-from .const import Brand, DoorStatus, LockStatus
+from .activity_log import LogRecord, _parse_log_event_packet
+from .const import DoorStatus, LockStatus, LogRead
 
 _LOGGER = logging.getLogger(__name__)
 
 
+@functools.cache
+def logger_for(address: str) -> logging.Logger:
+    """Return the capture logger of the lock at address."""
+    return _LOGGER.getChild(address.replace(":", "").lower())
+
+
 def log_record(
-    address: str,
+    logger: logging.Logger,
     name: str,
-    reply: bytes,
-    backlog: bool,
+    read: LogRead,
     since_change: float | None,
     lock: LockStatus,
     door: DoorStatus,
 ) -> None:
-    """Log reply's timing, lock and door status, flag, and both decodes as one line.
+    """Log read's timing, lock and door status, flag, and decode at debug on logger.
 
     since_change is the seconds since the last settled lock change, or None.
     """
-    logger = _LOGGER.getChild(address.replace(":", "").lower())
-    if not logger.isEnabledFor(logging.DEBUG):
-        return
     captured = time.time()
-    yale = parse_log_event_packet(reply, Brand.YALE)
-    time_stamp: int | None = getattr(yale, "time_stamp", None)
-    yale_text = _decoded_field(yale)
-    august_text = _decoded_field(parse_log_event_packet(reply, Brand.AUGUST))
+    record = _parse_log_event_packet(read.reply)
+    time_stamp: int | None = getattr(record, "time_stamp", None)
     fields = [
         ("captured", _time(captured)),
-        ("log_type", f"0x{reply[0x04]:02X}"),
+        ("log_type", f"0x{read.reply[0x04]:02X}"),
         ("lock_time", "-" if time_stamp is None else _time(time_stamp)),
         ("lag", "-" if time_stamp is None else f"{captured - time_stamp:.3f}"),
         ("since_change", "-" if since_change is None else f"{since_change:.3f}"),
         ("lock", lock.name),
         ("door", door.name),
-        ("backlog", str(backlog)),
-        ("raw", reply.hex()),
-        ("yale", yale_text),
+        ("backlog", str(read.backlog)),
+        ("raw", read.reply.hex()),
+        ("record", _decoded_field(record)),
     ]
-    if august_text != yale_text:
-        fields.append(("august", august_text))
     logger.debug(
         "%s: activity record %s",
         name,
@@ -81,12 +79,6 @@ def _value(name: str, value: object) -> str:
         return value.name
     if isinstance(value, int) and (name == "time_stamp" or name.endswith("_time")):
         return _time(value)
-    if isinstance(value, str):
-        # Percent-encoding leaves no space, comma, equals sign, or parenthesis
-        # in the value.
-        return quote(value, safe="")
-    if isinstance(value, tuple):
-        return ":".join(_value(name, item) for item in value)
     return str(value)
 
 

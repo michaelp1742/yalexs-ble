@@ -9,6 +9,7 @@ usage
 options
 lease
 keycodes
+activity_log
 ```
 
 ```{toctree}
