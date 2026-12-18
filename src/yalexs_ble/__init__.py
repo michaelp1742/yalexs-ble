@@ -25,7 +25,6 @@ from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
     DisconnectedError,
-    KeycodeError,
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
@@ -58,7 +57,6 @@ __all__ = [
     "DisconnectedError",
     "DoorStatus",
     "ExchangeTimes",
-    "KeycodeError",
     "LeaseEndedError",
     "LeasedLock",
     "Lock",
