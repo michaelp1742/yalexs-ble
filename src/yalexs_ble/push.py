@@ -31,7 +31,6 @@ from .const import (
     YALE_MFR_IDS,
     AuthState,
     BatteryState,
-    Brand,
     ConnectionInfo,
     DoorStatus,
     LockInfo,
@@ -241,6 +240,7 @@ _OPTIONS: dict[str, tuple[str, type]] = {
     "clock": ("_clock", bool),
     "door_sense": ("_door_sense_override", bool),
     "lease": ("_lease", bool),
+    "log_records": ("_log_records", bool),
     "parameters": ("_parameters", bool),
     "secure_mode": ("_secure_mode", bool),
     "status": ("_status", bool),
@@ -570,7 +570,6 @@ class PushLock:
         idle_disconnect_delay: float = DISCONNECT_DELAY,
         always_connected: bool = False,
         idle_disconnect_delay_pending_update: float = DISCONNECT_DELAY_PENDING_UPDATE,
-        brand: Brand | str | None = None,
     ) -> None:
         """Init the lock watcher."""
         if local_name is None and address is None:
@@ -583,8 +582,6 @@ class PushLock:
         self._address = address
         self._name: str | None = None
         self._lock_info: LockInfo | None = None
-        # A str is a Brand value, as a stored discovery hands it back.
-        self._brand = Brand(brand) if brand is not None else None
         self._lock_state: LockState | None = None
         self._last_adv_value = -1
         self._last_hk_state = -1
@@ -600,7 +597,6 @@ class PushLock:
         self._activity_drain = ActivityDrain(
             lock_name=lambda: self.name,
             address=lambda: self.address,
-            brand=lambda: self.brand,
             status=lambda: (self.lock_status, self.door_status),
             may_start=lambda: self._running and self.is_connected,
             hold_for_read=self._hold_for_drain_read,
@@ -742,13 +738,6 @@ class PushLock:
         return self._lock_info
 
     @property
-    def brand(self) -> Brand:
-        """The lock's brand: certain from its model, else as paired, else August."""
-        if self._lock_info is not None and (known := self._lock_info.brand) is not None:
-            return known
-        return self._brand or Brand.AUGUST
-
-    @property
     def configure_report(self) -> ConfigureReport | None:
         """Return the report of the last configure() call that returned, or None."""
         return self._configure_report
@@ -800,7 +789,7 @@ class PushLock:
     def register_log_record_callback(
         self, callback: LogRecordCallback
     ) -> Callable[[], None]:
-        """Register an async callback for every log record and its backlog flag.
+        """Register an async callback for every GetLog reply, as a LogRead.
 
         Returns the remover.
         """
@@ -821,6 +810,7 @@ class PushLock:
         # this version has the calls the name stands for.
         self._clock: bool | None = None
         self._lease: bool | None = None
+        self._log_records: bool | None = None
         self._parameters: bool | None = None
         self._secure_mode: bool | None = None
         self._status: bool | None = None
